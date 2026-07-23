@@ -1,0 +1,34 @@
+{
+  "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+  "type": "AdaptiveCard",
+  "version": "1.5",
+  "_comment": "Sent as a follow-up message once GET /jobs/{job_id} reports status == 'succeeded'. audio_url is a short-lived user-delegation SAS link (see sas_expiry_minutes in backend config) — never a permanent public URL, and the account key is never present anywhere in this card or the conversation.",
+  "body": [
+    {
+      "type": "TextBlock",
+      "text": "✅ 播客音频已生成",
+      "weight": "Bolder",
+      "size": "Medium"
+    },
+    {
+      "type": "TextBlock",
+      "text": "${episode_title} · 约 ${estimated_minutes} 分钟",
+      "isSubtle": true,
+      "wrap": true
+    },
+    {
+      "type": "TextBlock",
+      "text": "下载链接将在生成后短时间内失效，请尽快保存文件。",
+      "wrap": true,
+      "size": "Small",
+      "isSubtle": true
+    }
+  ],
+  "actions": [
+    {
+      "type": "Action.OpenUrl",
+      "title": "⬇️ 下载 MP3",
+      "url": "${audio_url}"
+    }
+  ]
+}

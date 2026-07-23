@@ -1,0 +1,190 @@
+{
+  "swagger": "2.0",
+  "info": {
+    "title": "Podcast Studio Backend Connector",
+    "description": "Custom connector for the M365 Copilot Studio Podcast Studio Agent. Wraps the Azure Container App backend service that performs (1) safe PDF/PPTX text extraction and (2) two-voice Chinese neural TTS synthesis + MP3 merging — capabilities Copilot Studio's low-code topics cannot do natively. All calls require an Entra ID OAuth2 client-credentials token; the backend never accepts anonymous requests and never returns account keys or SAS secrets to the topic beyond a short-lived, read-only audio download URL.",
+    "version": "1.0.0"
+  },
+  "host": "REPLACE_WITH_BACKEND_CONTAINER_APP_FQDN",
+  "basePath": "/",
+  "schemes": [ "https" ],
+  "consumes": [ "application/json" ],
+  "produces": [ "application/json" ],
+  "securityDefinitions": {
+    "oauth2-client-credentials": {
+      "type": "oauth2",
+      "flow": "application",
+      "tokenUrl": "https://login.microsoftonline.com/REPLACE_WITH_TENANT_ID/oauth2/v2.0/token",
+      "scopes": {
+        "api://REPLACE_WITH_BACKEND_APP_CLIENT_ID/.default": "Call the Podcast Studio backend service"
+      }
+    }
+  },
+  "security": [
+    { "oauth2-client-credentials": [] }
+  ],
+  "paths": {
+    "/extract": {
+      "post": {
+        "summary": "Extract text from an uploaded PDF/PPTX",
+        "description": "Accepts one PDF or PPTX file (multipart/form-data), validates its type/size/filename, safely parses it as untrusted data, and returns plain page/slide text for the generative-AI script topic to summarize. Never returns executable content.",
+        "operationId": "ExtractDocumentText",
+        "consumes": [ "multipart/form-data" ],
+        "parameters": [
+          {
+            "name": "file",
+            "in": "formData",
+            "required": true,
+            "type": "file",
+            "description": "The PPTX or PDF file uploaded by the user in the Teams/M365 Copilot conversation."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Extraction succeeded.",
+            "schema": { "$ref": "#/definitions/ExtractResponse" }
+          },
+          "400": {
+            "description": "Invalid file (wrong type, too large, unreadable). Show the detail message to the user and ask them to re-upload.",
+            "schema": { "$ref": "#/definitions/ErrorResponse" }
+          },
+          "401": { "description": "Missing/invalid OAuth2 token." }
+        }
+      }
+    },
+    "/synthesize": {
+      "post": {
+        "summary": "Synthesize the confirmed two-host script into a downloadable MP3",
+        "description": "Accepts the user-confirmed structured script plus voice/duration selections, starts an idempotent background synthesis job (SSML-chunked, two zh-CN neural voices, merged to one MP3, uploaded to a private blob container), and returns the job's current status immediately. Poll GET /jobs/{job_id} until status is 'succeeded' (with audio_url) or 'failed' (with error).",
+        "operationId": "SynthesizeEpisode",
+        "parameters": [
+          {
+            "name": "body",
+            "in": "body",
+            "required": true,
+            "schema": { "$ref": "#/definitions/SynthesizeRequest" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Job accepted/returned (idempotent on idempotency_key).",
+            "schema": { "$ref": "#/definitions/JobStatus" }
+          },
+          "400": {
+            "description": "Structured script failed schema validation (bad speaker value, empty/too-long turn, disallowed voice, script too long for the selected duration, etc). Show the detail message and let the user fix the script.",
+            "schema": { "$ref": "#/definitions/ErrorResponse" }
+          },
+          "401": { "description": "Missing/invalid OAuth2 token." }
+        }
+      }
+    },
+    "/jobs/{job_id}": {
+      "get": {
+        "summary": "Poll a synthesis job's status",
+        "operationId": "GetJobStatus",
+        "parameters": [
+          {
+            "name": "job_id",
+            "in": "path",
+            "required": true,
+            "type": "string"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current job status.",
+            "schema": { "$ref": "#/definitions/JobStatus" }
+          },
+          "401": { "description": "Missing/invalid OAuth2 token." },
+          "404": { "description": "Unknown job id." }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "PageText": {
+      "type": "object",
+      "properties": {
+        "page_number": { "type": "integer" },
+        "text": { "type": "string" }
+      }
+    },
+    "ExtractResponse": {
+      "type": "object",
+      "properties": {
+        "filename": { "type": "string" },
+        "pages": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/PageText" }
+        },
+        "total_chars": { "type": "integer" }
+      }
+    },
+    "ScriptTurn": {
+      "type": "object",
+      "required": [ "speaker", "text" ],
+      "properties": {
+        "speaker": { "type": "string", "enum": [ "host", "guest" ] },
+        "text": { "type": "string" }
+      }
+    },
+    "SynthesizeRequest": {
+      "type": "object",
+      "required": [ "idempotency_key", "turns", "host_voice", "guest_voice" ],
+      "properties": {
+        "idempotency_key": {
+          "type": "string",
+          "description": "Stable per-confirmation key (e.g. Copilot Studio conversation id + a monotonically increasing confirm counter) so a retried flow run does not trigger duplicate synthesis."
+        },
+        "turns": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/ScriptTurn" }
+        },
+        "host_voice": {
+          "type": "string",
+          "description": "e.g. zh-CN-YunjianNeural",
+          "enum": [
+            "zh-CN-YunjianNeural",
+            "zh-CN-XiaochenNeural",
+            "zh-CN-XiaoxiaoNeural",
+            "zh-CN-YunxiNeural",
+            "zh-CN-YunyangNeural",
+            "zh-CN-XiaoyiNeural"
+          ]
+        },
+        "guest_voice": {
+          "type": "string",
+          "description": "e.g. zh-CN-XiaoxiaoNeural",
+          "enum": [
+            "zh-CN-YunjianNeural",
+            "zh-CN-XiaochenNeural",
+            "zh-CN-XiaoxiaoNeural",
+            "zh-CN-YunxiNeural",
+            "zh-CN-YunyangNeural",
+            "zh-CN-XiaoyiNeural"
+          ]
+        },
+        "target_minutes": { "type": "integer", "enum": [ 5, 10, 15 ], "default": 10 }
+      }
+    },
+    "JobStatus": {
+      "type": "object",
+      "properties": {
+        "job_id": { "type": "string" },
+        "status": { "type": "string", "enum": [ "queued", "processing", "succeeded", "failed" ] },
+        "progress_percent": { "type": "integer" },
+        "audio_url": {
+          "type": "string",
+          "description": "Short-lived (see sas_expiry_minutes) user-delegation SAS URL, present only when status is 'succeeded'. Never a permanent/public link."
+        },
+        "error": { "type": "string" }
+      }
+    },
+    "ErrorResponse": {
+      "type": "object",
+      "properties": {
+        "detail": { "type": "string" }
+      }
+    }
+  }
+}

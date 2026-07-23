@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+# Azure Developer CLI
+.azure/*.env
+.azure/**/config.json
+
+# Editors/OS
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Local env files
+.env
+.env.local

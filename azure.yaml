@@ -1,0 +1,25 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/Azure/azure-dev/main/schemas/v1.0/azure.yaml.json
+name: podcast-studio-backend
+metadata:
+  template: podcast-studio-backend@0.1.0
+# This azd project provisions and deploys ONLY the small backend service
+# (PDF/PPTX extraction + Azure AI Speech synthesis) that a Microsoft 365
+# Copilot Studio Agent calls via a custom connector. There is no separate
+# frontend service — the user-facing experience is the Copilot Studio Agent
+# itself (published to Teams / M365 Copilot), which is authored and hosted in
+# the Power Platform, not in this repo. See .azure/deployment-plan.md and
+# agent/README.md for the full architecture and the manual Copilot Studio /
+# Entra App Registration setup steps that accompany this infrastructure.
+services:
+  backend:
+    project: src/backend-service
+    language: python
+    host: containerapp
+    docker:
+      path: Dockerfile
+      context: .
+      # Build the image in ACR (az acr build) rather than requiring a local
+      # Docker/Podman daemon — more robust for CI/agent-driven deployments
+      # and avoids depending on Docker Desktop being installed/running on
+      # whichever machine runs `azd provision`/`azd deploy`.
+      remoteBuild: true

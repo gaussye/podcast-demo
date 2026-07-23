@@ -1,0 +1,27 @@
+{
+  "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+  "type": "AdaptiveCard",
+  "version": "1.5",
+  "_comment": "Generic error card reused across topics: bad upload (400 from /extract), invalid script (400 from /synthesize schema validation), or a failed job (status == 'failed' from GET /jobs/{job_id}). ${error_detail} should be the backend's `detail` field verbatim (already a safe, user-facing message — never raw stack traces) or a topic-level friendly fallback string.",
+  "body": [
+    {
+      "type": "TextBlock",
+      "text": "⚠️ ${error_title}",
+      "weight": "Bolder",
+      "size": "Medium",
+      "color": "Attention"
+    },
+    {
+      "type": "TextBlock",
+      "text": "${error_detail}",
+      "wrap": true
+    }
+  ],
+  "actions": [
+    {
+      "type": "Action.Submit",
+      "title": "🔁 重试",
+      "data": { "action": "retry" }
+    }
+  ]
+}
