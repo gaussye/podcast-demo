@@ -1,0 +1,794 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import express from 'express';
+import multer from 'multer';
+import { createLogger } from './logger';
+import { loadConfig } from './config';
+import { AppError, isAppError, toErrorMessage } from './errors';
+import { buildInternalBlobName, MAX_UPLOAD_BYTES, validateUploadedFile } from './fileValidation';
+import { FileJobStore, InMemoryJobStore, JobStore } from './jobStore';
+import { MockScriptGenerator } from './mockWorkflow';
+import {
+  confirmScriptRequestSchema,
+  createAudioJobRequestSchema,
+  createScriptRequestSchema,
+  podcastScriptSchema,
+  updateScriptRequestSchema,
+} from './schemas';
+import { MockSpeechSynthesizer, RealAzureSpeechSynthesizer } from './speechClient';
+import { LocalDiskBlobStore, RealAzureBlobStore } from './storageClient';
+import { buildPreviewText, extractTextFromDocument } from './textExtraction';
+import {
+  AudioJobRecord,
+  BlobStore,
+  CHINESE_VOICE_OPTIONS,
+  DocumentRecord,
+  PodcastScript,
+  ScriptGenerator,
+  ScriptRecord,
+  SpeechSynthesizer,
+} from './types';
+import { RealWorkflowScriptGenerator } from './workflowClient';
+
+export interface AppDependencies {
+  config: ReturnType<typeof loadConfig>;
+  logger: ReturnType<typeof createLogger>;
+  jobStore: JobStore;
+  scriptGenerator: ScriptGenerator;
+  speechSynthesizer: SpeechSynthesizer;
+  blobStore: BlobStore;
+}
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_UPLOAD_BYTES,
+    files: 1,
+  },
+});
+
+function now(): string {
+  return new Date().toISOString();
+}
+
+function newId(prefix: string): string {
+  return `${prefix}_${crypto.randomUUID()}`;
+}
+
+function buildSafeDownloadFileName(documentId: string): string {
+  return `podcast-${documentId}.mp3`;
+}
+
+function normalizeErrorMessage(message: string | undefined): string | undefined {
+  if (!message) {
+    return undefined;
+  }
+
+  return message.length > 300 ? `${message.slice(0, 300)}…` : message;
+}
+
+function serializeDocument(document: DocumentRecord) {
+  return {
+    id: document.id,
+    requestId: document.requestId,
+    status: document.status,
+    originalFileName: document.originalFileName,
+    fileType: document.fileType,
+    sizeBytes: document.sizeBytes,
+    previewText: document.previewText,
+    textLength: document.extractedText.length,
+    currentScriptId: document.currentScriptId,
+    currentAudioJobId: document.currentAudioJobId,
+    createdAt: document.createdAt,
+    updatedAt: document.updatedAt,
+    errorCode: document.errorCode,
+    errorMessage: document.errorMessage,
+  };
+}
+
+function serializeScript(script: ScriptRecord) {
+  return {
+    id: script.id,
+    requestId: script.requestId,
+    documentId: script.documentId,
+    participantCount: script.participantCount,
+    targetDurationMinutes: script.targetDurationMinutes,
+    style: script.style,
+    status: script.status,
+    confirmed: script.confirmed,
+    confirmedAt: script.confirmedAt,
+    title: script.title,
+    hostVoiceHint: script.hostVoiceHint,
+    guestVoiceHint: script.guestVoiceHint,
+    turns: script.turns,
+    createdAt: script.createdAt,
+    updatedAt: script.updatedAt,
+    errorCode: script.errorCode,
+    errorMessage: script.errorMessage,
+  };
+}
+
+function serializeAudioJob(audioJob: AudioJobRecord) {
+  return {
+    id: audioJob.id,
+    requestId: audioJob.requestId,
+    documentId: audioJob.documentId,
+    scriptId: audioJob.scriptId,
+    status: audioJob.status,
+    hostVoice: audioJob.hostVoice,
+    guestVoice: audioJob.guestVoice,
+    downloadUrl:
+      audioJob.status === 'audio_ready' ? `/api/audio-jobs/${audioJob.id}/download` : null,
+    downloadFileName: audioJob.downloadFileName,
+    createdAt: audioJob.createdAt,
+    updatedAt: audioJob.updatedAt,
+    errorCode: audioJob.errorCode,
+    errorMessage: audioJob.errorMessage,
+  };
+}
+
+function resolveStaticDir(): string | null {
+  const candidates = [
+    path.resolve(__dirname, '..', 'client'),
+    path.resolve(__dirname, '..', '..', 'dist', 'client'),
+    path.resolve(process.cwd(), 'dist', 'client'),
+  ];
+
+  return candidates.find((candidate) => fs.existsSync(path.join(candidate, 'index.html'))) ?? null;
+}
+
+export function buildDefaultDependencies(): AppDependencies {
+  const config = loadConfig();
+  const logger = createLogger();
+  const jobStore = new FileJobStore(path.join(config.dataDir, 'job-store.json'));
+  const scriptGenerator =
+    config.workflowTriggerUrl && config.workflowSharedSecret
+      ? new RealWorkflowScriptGenerator(config.workflowTriggerUrl, config.workflowSharedSecret)
+      : new MockScriptGenerator();
+  const speechSynthesizer =
+    config.speechKey && config.speechRegion
+      ? new RealAzureSpeechSynthesizer(config.speechKey, config.speechRegion)
+      : new MockSpeechSynthesizer();
+  const blobStore = config.storageAccountUrl
+    ? new RealAzureBlobStore(config.storageAccountUrl)
+    : new LocalDiskBlobStore(path.join(config.dataDir, 'blobs'));
+
+  return {
+    config,
+    logger,
+    jobStore,
+    scriptGenerator,
+    speechSynthesizer,
+    blobStore,
+  };
+}
+
+async function synthesizeAudioJob(
+  dependencies: AppDependencies,
+  audioJob: AudioJobRecord,
+  script: PodcastScript,
+): Promise<void> {
+  const { blobStore, jobStore, logger, speechSynthesizer } = dependencies;
+
+  try {
+    logger.info(
+      {
+        event: 'audio_job_started',
+        audioJobId: audioJob.id,
+        documentId: audioJob.documentId,
+        scriptId: audioJob.scriptId,
+      },
+      'audio_job_started',
+    );
+
+    const audioBuffer = await speechSynthesizer.synthesizeScript({
+      script,
+      hostVoice: audioJob.hostVoice,
+      guestVoice: audioJob.guestVoice,
+    });
+    const audioReference = await blobStore.writeBuffer(
+      'audio',
+      `${audioJob.id}.mp3`,
+      audioBuffer,
+      'audio/mpeg',
+    );
+
+    await jobStore.updateAudioJob(audioJob.id, (current) => ({
+      ...current,
+      status: 'audio_ready',
+      audio: audioReference,
+      updatedAt: now(),
+    }));
+    await jobStore.updateDocument(audioJob.documentId, (document) => ({
+      ...document,
+      status: 'audio_ready',
+      currentAudioJobId: audioJob.id,
+      updatedAt: now(),
+      errorCode: undefined,
+      errorMessage: undefined,
+    }));
+
+    logger.info(
+      {
+        event: 'audio_job_completed',
+        audioJobId: audioJob.id,
+        documentId: audioJob.documentId,
+        scriptId: audioJob.scriptId,
+        byteLength: audioBuffer.length,
+      },
+      'audio_job_completed',
+    );
+  } catch (error) {
+    const message = normalizeErrorMessage(toErrorMessage(error));
+    await jobStore.updateAudioJob(audioJob.id, (current) => ({
+      ...current,
+      status: 'failed',
+      updatedAt: now(),
+      errorCode: isAppError(error) ? error.code : 'AUDIO_JOB_FAILED',
+      errorMessage: message,
+    }));
+    await jobStore.updateDocument(audioJob.documentId, (document) => ({
+      ...document,
+      status: 'failed',
+      updatedAt: now(),
+      errorCode: isAppError(error) ? error.code : 'AUDIO_JOB_FAILED',
+      errorMessage: message,
+    }));
+    logger.error(
+      {
+        event: 'audio_job_failed',
+        audioJobId: audioJob.id,
+        documentId: audioJob.documentId,
+        scriptId: audioJob.scriptId,
+        error: message,
+      },
+      'audio_job_failed',
+    );
+  }
+}
+
+export function createApp(overrides: Partial<AppDependencies> = {}) {
+  const defaults = buildDefaultDependencies();
+  const dependencies: AppDependencies = {
+    ...defaults,
+    ...overrides,
+  };
+
+  const { blobStore, config, jobStore, logger, scriptGenerator, speechSynthesizer } =
+    dependencies;
+  const app = express();
+
+  app.use(express.json({ limit: '2mb' }));
+
+  app.get('/healthz', (_request, response) => {
+    response.json({ status: 'ok' });
+  });
+
+  app.get('/readyz', async (_request, response) => {
+    const [blob, workflow, speech] = await Promise.all([
+      blobStore.checkReadiness(),
+      scriptGenerator.checkReadiness(),
+      speechSynthesizer.checkReadiness(),
+    ]);
+    const ok = blob.ok && workflow.ok && speech.ok;
+    response.status(ok ? 200 : 503).json({
+      status: ok ? 'ready' : 'not_ready',
+      dependencies: {
+        storage: blob,
+        workflow,
+        speech,
+      },
+    });
+  });
+
+  app.get('/api/voices', (_request, response) => {
+    response.json({
+      defaultHostVoice: config.defaultHostVoice,
+      defaultGuestVoice: config.defaultGuestVoice,
+      voices: CHINESE_VOICE_OPTIONS,
+    });
+  });
+
+  app.post('/api/documents', upload.single('file'), async (request, response, next) => {
+    try {
+      const requestId = String(request.body.requestId ?? '').trim();
+      if (!requestId) {
+        throw new AppError(400, 'REQUEST_ID_REQUIRED', '上传请求必须提供 requestId。');
+      }
+
+      const existing = await jobStore.getDocumentByRequestId(requestId);
+      if (existing) {
+        response.json({ document: serializeDocument(existing), reused: true });
+        return;
+      }
+
+      if (!request.file) {
+        throw new AppError(400, 'UPLOAD_FILE_REQUIRED', '请选择一个 PDF 或 PPTX 文件。');
+      }
+
+      const fileType = await validateUploadedFile(
+        request.file.originalname,
+        request.file.mimetype,
+        request.file.buffer,
+      );
+      const documentId = newId('doc');
+      const createdAt = now();
+      const created = await jobStore.createDocumentIfAbsent(requestId, {
+        id: documentId,
+        requestId,
+        status: 'uploaded',
+        originalFileName: request.file.originalname,
+        fileType,
+        sizeBytes: request.file.size,
+        extractedText: '',
+        previewText: '',
+        createdAt,
+        updatedAt: createdAt,
+      });
+
+      if (!created.created) {
+        response.json({ document: serializeDocument(created.record), reused: true });
+        return;
+      }
+
+      logger.info(
+        {
+          event: 'upload_received',
+          documentId,
+          requestId,
+          fileType,
+          sizeBytes: request.file.size,
+        },
+        'upload_received',
+      );
+
+      try {
+        const storage = await blobStore.writeBuffer(
+          'documents',
+          buildInternalBlobName(documentId, fileType),
+          request.file.buffer,
+          request.file.mimetype,
+        );
+        const extractedText = await extractTextFromDocument(fileType, request.file.buffer);
+        const previewText = buildPreviewText(extractedText);
+
+        const updated = await jobStore.updateDocument(documentId, (document) => ({
+          ...document,
+          storage,
+          extractedText,
+          previewText,
+          updatedAt: now(),
+          status: 'uploaded',
+          errorCode: undefined,
+          errorMessage: undefined,
+        }));
+
+        logger.info(
+          {
+            event: 'upload_succeeded',
+            documentId,
+            textLength: extractedText.length,
+          },
+          'upload_succeeded',
+        );
+
+        response.status(201).json({ document: serializeDocument(updated) });
+      } catch (error) {
+        await jobStore.updateDocument(documentId, (document) => ({
+          ...document,
+          status: 'failed',
+          updatedAt: now(),
+          errorCode: isAppError(error) ? error.code : 'DOCUMENT_PROCESSING_FAILED',
+          errorMessage: normalizeErrorMessage(toErrorMessage(error)),
+        }));
+        logger.error(
+          {
+            event: 'upload_failed',
+            documentId,
+            requestId,
+            error: normalizeErrorMessage(toErrorMessage(error)),
+          },
+          'upload_failed',
+        );
+        throw error;
+      }
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post('/api/scripts', async (request, response, next) => {
+    try {
+      const input = createScriptRequestSchema.parse(request.body);
+      const existing = await jobStore.getScriptByRequestId(input.requestId);
+      if (existing) {
+        if (existing.status === 'failed') {
+          throw new AppError(
+            502,
+            existing.errorCode ?? 'SCRIPT_GENERATION_FAILED',
+            existing.errorMessage ?? '脚本生成失败，请更换 requestId 后重试。',
+          );
+        }
+        response.json({ script: serializeScript(existing), reused: true });
+        return;
+      }
+
+      const document = await jobStore.getDocument(input.documentId);
+      if (!document) {
+        throw new AppError(404, 'DOCUMENT_NOT_FOUND', '找不到对应文档。');
+      }
+      if (document.status === 'failed') {
+        throw new AppError(409, 'DOCUMENT_FAILED', '文档当前处于失败状态，无法生成脚本。');
+      }
+      if (document.status === 'script_confirmed' || document.status === 'audio_pending') {
+        throw new AppError(409, 'SCRIPT_ALREADY_CONFIRMED', '脚本已确认，不能重新生成。');
+      }
+
+      const createdAt = now();
+      const created = await jobStore.createScriptIfAbsent(input.requestId, {
+        id: newId('script'),
+        requestId: input.requestId,
+        documentId: input.documentId,
+        participantCount: input.participantCount,
+        targetDurationMinutes: input.targetDurationMinutes,
+        style: input.style,
+        title: '脚本生成中',
+        turns: [
+          { speaker: 'host', text: '脚本生成中，请稍候。' },
+          { speaker: 'guest', text: '脚本生成中，请稍候。' },
+        ],
+        status: 'pending',
+        confirmed: false,
+        createdAt,
+        updatedAt: createdAt,
+      });
+
+      if (!created.created) {
+        response.json({ script: serializeScript(created.record), reused: true });
+        return;
+      }
+
+      logger.info(
+        {
+          event: 'script_generation_requested',
+          documentId: document.id,
+          scriptId: created.record.id,
+          requestId: input.requestId,
+          textLength: document.extractedText.length,
+          styleLength: input.style.length,
+        },
+        'script_generation_requested',
+      );
+
+      try {
+        const generatedScript = podcastScriptSchema.parse(
+          await scriptGenerator.generateScript({
+            documentText: document.extractedText,
+            participantCount: input.participantCount,
+            targetDurationMinutes: input.targetDurationMinutes,
+            style: input.style,
+            requestId: input.requestId,
+          }),
+        );
+        const updated = await jobStore.updateScript(created.record.id, (script) => ({
+          ...script,
+          ...generatedScript,
+          status: 'ready',
+          updatedAt: now(),
+          errorCode: undefined,
+          errorMessage: undefined,
+        }));
+        await jobStore.updateDocument(document.id, (current) => ({
+          ...current,
+          status: 'script_generated',
+          currentScriptId: updated.id,
+          updatedAt: now(),
+          errorCode: undefined,
+          errorMessage: undefined,
+        }));
+
+        logger.info(
+          {
+            event: 'script_generation_succeeded',
+            documentId: document.id,
+            scriptId: updated.id,
+            turnCount: updated.turns.length,
+          },
+          'script_generation_succeeded',
+        );
+
+        response.status(201).json({ script: serializeScript(updated) });
+      } catch (error) {
+        await jobStore.updateScript(created.record.id, (script) => ({
+          ...script,
+          status: 'failed',
+          updatedAt: now(),
+          errorCode: isAppError(error) ? error.code : 'SCRIPT_GENERATION_FAILED',
+          errorMessage: normalizeErrorMessage(toErrorMessage(error)),
+        }));
+        await jobStore.updateDocument(document.id, (current) => ({
+          ...current,
+          status: 'failed',
+          updatedAt: now(),
+          errorCode: isAppError(error) ? error.code : 'SCRIPT_GENERATION_FAILED',
+          errorMessage: normalizeErrorMessage(toErrorMessage(error)),
+        }));
+        logger.error(
+          {
+            event: 'script_generation_failed',
+            documentId: document.id,
+            scriptId: created.record.id,
+            error: normalizeErrorMessage(toErrorMessage(error)),
+          },
+          'script_generation_failed',
+        );
+        throw error;
+      }
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.patch('/api/scripts/:id', async (request, response, next) => {
+    try {
+      const input = updateScriptRequestSchema.parse(request.body);
+      const mutationTarget = await jobStore.getMutationTarget('script:update', input.requestId);
+      if (mutationTarget?.entityType === 'script') {
+        const existing = await jobStore.getScript(mutationTarget.entityId);
+        if (existing) {
+          response.json({ script: serializeScript(existing), reused: true });
+          return;
+        }
+      }
+
+      const script = await jobStore.getScript(request.params.id);
+      if (!script) {
+        throw new AppError(404, 'SCRIPT_NOT_FOUND', '找不到对应脚本。');
+      }
+      if (script.confirmed) {
+        throw new AppError(409, 'SCRIPT_ALREADY_CONFIRMED', '脚本已确认，不能再修改。');
+      }
+
+      const updated = await jobStore.updateScript(script.id, (current) => ({
+        ...current,
+        title: input.title ?? current.title,
+        turns: input.turns ?? current.turns,
+        updatedAt: now(),
+      }));
+      await jobStore.markMutationHandled('script:update', input.requestId, 'script', script.id);
+
+      logger.info(
+        {
+          event: 'script_edited',
+          scriptId: script.id,
+          documentId: script.documentId,
+          turnCount: updated.turns.length,
+        },
+        'script_edited',
+      );
+
+      response.json({ script: serializeScript(updated) });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post('/api/scripts/:id/confirm', async (request, response, next) => {
+    try {
+      const input = confirmScriptRequestSchema.parse(request.body);
+      const mutationTarget = await jobStore.getMutationTarget('script:confirm', input.requestId);
+      if (mutationTarget?.entityType === 'script') {
+        const existing = await jobStore.getScript(mutationTarget.entityId);
+        if (existing) {
+          response.json({ script: serializeScript(existing), reused: true });
+          return;
+        }
+      }
+
+      const script = await jobStore.getScript(request.params.id);
+      if (!script) {
+        throw new AppError(404, 'SCRIPT_NOT_FOUND', '找不到对应脚本。');
+      }
+
+      const confirmed = script.confirmed
+        ? script
+        : await jobStore.updateScript(script.id, (current) => ({
+            ...current,
+            confirmed: true,
+            confirmedAt: now(),
+            updatedAt: now(),
+          }));
+      await jobStore.updateDocument(script.documentId, (document) => ({
+        ...document,
+        status: 'script_confirmed',
+        currentScriptId: script.id,
+        updatedAt: now(),
+      }));
+      await jobStore.markMutationHandled('script:confirm', input.requestId, 'script', script.id);
+
+      logger.info(
+        {
+          event: 'script_confirmed',
+          scriptId: script.id,
+          documentId: script.documentId,
+        },
+        'script_confirmed',
+      );
+
+      response.json({ script: serializeScript(confirmed) });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post('/api/audio-jobs', async (request, response, next) => {
+    try {
+      const input = createAudioJobRequestSchema.parse(request.body);
+      const existing = await jobStore.getAudioJobByRequestId(input.requestId);
+      if (existing) {
+        response.json({ audioJob: serializeAudioJob(existing), reused: true });
+        return;
+      }
+
+      const [document, script] = await Promise.all([
+        jobStore.getDocument(input.documentId),
+        jobStore.getScript(input.scriptId),
+      ]);
+      if (!document) {
+        throw new AppError(404, 'DOCUMENT_NOT_FOUND', '找不到对应文档。');
+      }
+      if (!script) {
+        throw new AppError(404, 'SCRIPT_NOT_FOUND', '找不到对应脚本。');
+      }
+      if (!script.confirmed || document.status !== 'script_confirmed') {
+        throw new AppError(403, 'SCRIPT_NOT_CONFIRMED', '请先明确确认脚本，再生成音频。');
+      }
+
+      const createdAt = now();
+      const created = await jobStore.createAudioJobIfAbsent(input.requestId, {
+        id: newId('audio'),
+        requestId: input.requestId,
+        documentId: document.id,
+        scriptId: script.id,
+        status: 'audio_pending',
+        hostVoice: input.hostVoice,
+        guestVoice: input.guestVoice,
+        downloadFileName: buildSafeDownloadFileName(document.id),
+        createdAt,
+        updatedAt: createdAt,
+      });
+
+      if (!created.created) {
+        response.json({ audioJob: serializeAudioJob(created.record), reused: true });
+        return;
+      }
+
+      await jobStore.updateDocument(document.id, (current) => ({
+        ...current,
+        status: 'audio_pending',
+        currentAudioJobId: created.record.id,
+        updatedAt: now(),
+      }));
+
+      void synthesizeAudioJob(dependencies, created.record, script);
+
+      response.status(202).json({ audioJob: serializeAudioJob(created.record) });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get('/api/audio-jobs/:id', async (request, response, next) => {
+    try {
+      const audioJob = await jobStore.getAudioJob(request.params.id);
+      if (!audioJob) {
+        throw new AppError(404, 'AUDIO_JOB_NOT_FOUND', '找不到对应音频任务。');
+      }
+
+      response.json({ audioJob: serializeAudioJob(audioJob) });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get('/api/audio-jobs/:id/download', async (request, response, next) => {
+    try {
+      const audioJob = await jobStore.getAudioJob(request.params.id);
+      if (!audioJob) {
+        throw new AppError(404, 'AUDIO_JOB_NOT_FOUND', '找不到对应音频任务。');
+      }
+      if (audioJob.status !== 'audio_ready' || !audioJob.audio) {
+        throw new AppError(409, 'AUDIO_NOT_READY', '音频尚未生成完成。');
+      }
+
+      logger.info(
+        {
+          event: 'download_issued',
+          audioJobId: audioJob.id,
+          documentId: audioJob.documentId,
+        },
+        'download_issued',
+      );
+
+      const signedUrl = await blobStore.getDownloadUrl(audioJob.audio, audioJob.downloadFileName);
+      if (signedUrl) {
+        response.redirect(signedUrl);
+        return;
+      }
+
+      const buffer = await blobStore.readBuffer(audioJob.audio);
+      response.setHeader('Content-Type', audioJob.audio.contentType);
+      response.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${audioJob.downloadFileName}"`,
+      );
+      response.send(buffer);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  const staticDir = resolveStaticDir();
+  if (staticDir) {
+    app.use(express.static(staticDir));
+    app.get('*', (request, response, next) => {
+      if (request.path.startsWith('/api/') || request.path === '/healthz' || request.path === '/readyz') {
+        next();
+        return;
+      }
+      response.sendFile(path.join(staticDir, 'index.html'));
+    });
+  }
+
+  app.use(
+    (
+      error: unknown,
+      _request: express.Request,
+      response: express.Response,
+      _next: express.NextFunction,
+    ) => {
+      if (error instanceof multer.MulterError && error.code === 'LIMIT_FILE_SIZE') {
+        response.status(413).json({
+          error: {
+            code: 'UPLOAD_TOO_LARGE',
+            message: `文件大小不能超过 ${MAX_UPLOAD_BYTES / (1024 * 1024)}MB。`,
+          },
+        });
+        return;
+      }
+
+      if (isAppError(error)) {
+        response.status(error.statusCode).json({
+          error: {
+            code: error.code,
+            message: error.message,
+            details: error.details,
+          },
+        });
+        return;
+      }
+
+      logger.error({ error: toErrorMessage(error) }, 'unhandled_error');
+      response.status(500).json({
+        error: {
+          code: 'INTERNAL_SERVER_ERROR',
+          message: '服务器发生未知错误，请稍后再试。',
+        },
+      });
+    },
+  );
+
+  return app;
+}
+
+export function createTestDependencies(): AppDependencies {
+  const defaults = buildDefaultDependencies();
+  return {
+    ...defaults,
+    jobStore: new InMemoryJobStore(),
+    scriptGenerator: new MockScriptGenerator(),
+    speechSynthesizer: new MockSpeechSynthesizer(),
+    blobStore: new LocalDiskBlobStore(path.join(process.cwd(), '.data', 'test-blobs')),
+  };
+}
