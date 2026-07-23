@@ -120,7 +120,10 @@ export class RealAzureBlobStore implements BlobStore {
 
   async checkReadiness(): Promise<ReadinessCheckResult> {
     try {
-      await this.serviceClient.getProperties();
+      // Use a container-level call (covered by "Storage Blob Data Contributor"'s
+      // containers/read action) rather than the account-level service properties
+      // call, which requires blobServices/read — an action that role does not grant.
+      await this.getContainerClient('documents').getProperties();
       return { ok: true, mode: this.mode, details: 'Azure Blob Storage 可访问。' };
     } catch (error) {
       return {

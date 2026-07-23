@@ -4,13 +4,13 @@
     "module": "CommonJS",
     "moduleResolution": "Node",
     "outDir": "dist/server",
-    "rootDir": ".",
+    "rootDir": "server",
     "strict": true,
     "esModuleInterop": true,
     "forceConsistentCasingInFileNames": true,
     "skipLibCheck": true,
     "resolveJsonModule": true,
-    "types": ["node", "vitest/globals"]
+    "types": ["node"]
   },
-  "include": ["server/**/*.ts", "tests/**/*.ts", "vitest.config.ts"]
+  "include": ["server/**/*.ts"]
 }

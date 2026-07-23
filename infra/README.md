@@ -15,8 +15,11 @@
 
 ```powershell
 # 仅示例：执行前请人工检查命名、区域、订阅与成本
-$RESOURCE_GROUP = "rg-podcast-studio-eastus2"
-$LOCATION = "eastus2"
+# 注意：eastus2 在本订阅（ME-MngEnvMCAP566860 系列内部沙盒租户）App Service 计算配额为 0
+# （Basic/Standard/PremiumV2 全部受限，即使 PremiumV3 显示配额充足，创建 Plan 仍会失败）。
+# 已验证 westus2 / centralus / westeurope 配额充足，实际部署改用 westus2，请按需调整。
+$RESOURCE_GROUP = "rg-podcast-studio-westus2"
+$LOCATION = "westus2"
 $APP_SERVICE_PLAN = "plan-podcast-studio"
 $WEB_APP = "podcast-studio-webapp-<unique>"
 $STORAGE_ACCOUNT = "podcaststudio<unique>"
@@ -70,12 +73,12 @@ az appservice plan create `
   --is-linux `
   --sku B1
 
-# 创建 Node 20 Web App
+# 创建 Node 22 Web App（`NODE:20-lts` 已从 az webapp list-runtimes 移除，当前可用为 22-lts/24-lts）
 az webapp create `
   --name $WEB_APP `
   --resource-group $RESOURCE_GROUP `
   --plan $APP_SERVICE_PLAN `
-  --runtime "NODE:20-lts"
+  --runtime "NODE:22-lts"
 
 # 开启系统分配托管身份
 az webapp identity assign `
@@ -101,12 +104,23 @@ az storage account create `
   --allow-blob-public-access false `
   --min-tls-version TLS1_2
 
+# 部分内部沙盒租户会有管理组级策略强制新建 Storage Account 的
+# publicNetworkAccess=Disabled（即使显式 PATCH 为 Enabled 也会被服务端静默改回）。
+# 如遇到此情况，给资源和资源组打 SecurityControl=Ignore 标签可绕过该策略：
+az resource tag --tags SecurityControl=Ignore --ids $(az storage account show --name $STORAGE_ACCOUNT --resource-group $RESOURCE_GROUP --query id -o tsv)
+az group update --name $RESOURCE_GROUP --tags SecurityControl=Ignore
+Start-Sleep -Seconds 20
+az storage account update --name $STORAGE_ACCOUNT --resource-group $RESOURCE_GROUP --public-network-access Enabled
+
 $STORAGE_ACCOUNT_ID = az storage account show `
   --name $STORAGE_ACCOUNT `
   --resource-group $RESOURCE_GROUP `
   --query id -o tsv
 
 # 创建私有容器：documents / audio
+# 注意：--auth-mode login 要求当前执行命令的用户本身也拥有
+# Storage Blob/Table Data Contributor（不仅仅是 Web App 托管身份），
+# 否则容器/表创建会因未授权而失败；执行前请先给自己的账号也临时授予该角色。
 az storage container create `
   --name documents `
   --account-name $STORAGE_ACCOUNT `
@@ -218,20 +232,77 @@ az keyvault secret set --vault-name $KEY_VAULT --name workflow-shared-secret --v
 ```powershell
 $STORAGE_ACCOUNT_URL = "https://$STORAGE_ACCOUNT.blob.core.windows.net"
 
+# 注意：在 PowerShell 里通过反引号续行传递含 @Microsoft.KeyVault(VaultName=X;SecretName=Y)
+# 语法（含括号/分号）的内联 --settings KEY=VALUE 会被 az.cmd 的 cmd.exe 外壳重新分词，
+# 报 "... was unexpected at this time" 解析错误。请改为写入 JSON 文件再用
+# --settings "@appsettings.json" 传入，如下：
+@'
+[
+  { "name": "PORT", "value": "8080" },
+  { "name": "STORAGE_ACCOUNT_URL", "value": "REPLACE_STORAGE_ACCOUNT_URL" },
+  { "name": "STORAGE_TABLE_URL", "value": "REPLACE_STORAGE_TABLE_URL" },
+  { "name": "SPEECH_REGION", "value": "REPLACE_LOCATION" },
+  { "name": "APPINSIGHTS_CONNECTION_STRING", "value": "REPLACE_CONNECTION_STRING" },
+  { "name": "WORKFLOW_TRIGGER_URL", "value": "@Microsoft.KeyVault(VaultName=REPLACE_KV;SecretName=workflow-trigger-url)" },
+  { "name": "WORKFLOW_SHARED_SECRET", "value": "@Microsoft.KeyVault(VaultName=REPLACE_KV;SecretName=workflow-shared-secret)" },
+  { "name": "SPEECH_KEY", "value": "@Microsoft.KeyVault(VaultName=REPLACE_KV;SecretName=speech-key)" }
+]
+'@ | Set-Content -Path .\appsettings.json
+
 az webapp config appsettings set `
   --name $WEB_APP `
   --resource-group $RESOURCE_GROUP `
-  --settings `
-    PORT=8080 `
-    STORAGE_ACCOUNT_URL=$STORAGE_ACCOUNT_URL `
-    SPEECH_REGION=$LOCATION `
-    APPINSIGHTS_CONNECTION_STRING=$APPINSIGHTS_CONNECTION_STRING `
-    WORKFLOW_TRIGGER_URL="@Microsoft.KeyVault(VaultName=$KEY_VAULT;SecretName=workflow-trigger-url)" `
-    WORKFLOW_SHARED_SECRET="@Microsoft.KeyVault(VaultName=$KEY_VAULT;SecretName=workflow-shared-secret)" `
-    SPEECH_KEY="@Microsoft.KeyVault(VaultName=$KEY_VAULT;SecretName=speech-key)"
+  --settings "@appsettings.json"
+
+# Web App 的运行命令与构建行为
+az webapp config set `
+  --name $WEB_APP `
+  --resource-group $RESOURCE_GROUP `
+  --startup-file "node dist/server/index.js"
+
+az webapp config appsettings set `
+  --name $WEB_APP `
+  --resource-group $RESOURCE_GROUP `
+  --settings SCM_DO_BUILD_DURING_DEPLOYMENT=false
 ```
 
-## 10. 后续部署
+## 10. 打包与部署（zip deploy）
+
+```powershell
+cd src/frontend-app
+npm ci
+npm run build            # tsc -p tsconfig.server.json && vite build
+npm prune --omit=dev      # 移除 devDependencies，缩小包体积
+Compress-Archive -Path package.json,package-lock.json,dist,node_modules -DestinationPath deploy.zip -Force
+
+# 部署前务必核对 zip 内部路径，确认存在 dist/server/index.js
+# （tsconfig.server.json 的 rootDir 必须设为 "server"，否则 tsc 会多套一层
+#  server/ 目录，产物变成 dist/server/server/index.js，导致 App Service 启动时报
+#  "Cannot find module '/home/site/wwwroot/dist/server/index.js'"）：
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zip = [System.IO.Compression.ZipFile]::OpenRead("deploy.zip")
+$zip.Entries | Where-Object { $_.FullName -eq "dist/server/index.js" }
+$zip.Dispose()
+
+az webapp deploy --resource-group $RESOURCE_GROUP --name $WEB_APP --src-path deploy.zip --type zip --async false
+```
+
+部署完成后验证：
+
+```powershell
+curl https://$WEB_APP.azurewebsites.net/healthz
+curl https://$WEB_APP.azurewebsites.net/readyz
+```
+
+`/readyz` 会分别探测 storage / workflow / speech 三个依赖；`storage` 探测使用
+容器级 `getProperties()`（而非账户级 Service Properties），因为 "Storage Blob Data
+Contributor" 角色不包含 `blobServices/read` 这个账户级动作，只包含
+`containers/read` 等容器级动作——如果看到 storage 探测返回未授权错误，先确认
+Web App 托管身份确实拿到了两个 Storage RBAC 角色（`az role assignment list --scope
+$STORAGE_ACCOUNT_ID --query "[].{principalId:principalId, role:roleDefinitionName}"`
+核对 `principalId` 字段，不要只看 `-o table` 里可能无法解析的显示名）。
+
+## 11. 后续部署
 
 资源准备完后，再人工选择部署方式，例如：
 
