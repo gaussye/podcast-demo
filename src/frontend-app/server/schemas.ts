@@ -53,3 +53,15 @@ export const createAudioJobRequestSchema = z
     requestId: z.string().trim().min(1).max(200),
   })
   .strict();
+
+// Used only by the M365 Copilot Studio Agent's custom connector (POST /api/agent/documents).
+// Copilot Studio topics fetch the Teams attachment bytes and base64-encode them via an
+// expression before calling the connector, since multipart/form-data support in the
+// custom connector wizard is historically less reliable than a plain JSON+base64 body.
+export const agentUploadDocumentRequestSchema = z
+  .object({
+    requestId: z.string().trim().min(1).max(200),
+    fileName: z.string().trim().min(1).max(260),
+    contentBase64: z.string().trim().min(1),
+  })
+  .strict();

@@ -10,6 +10,7 @@ import { buildInternalBlobName, MAX_UPLOAD_BYTES, validateUploadedFile } from '.
 import { FileJobStore, InMemoryJobStore, JobStore } from './jobStore';
 import { MockScriptGenerator } from './mockWorkflow';
 import {
+  agentUploadDocumentRequestSchema,
   confirmScriptRequestSchema,
   createAudioJobRequestSchema,
   createScriptRequestSchema,
@@ -29,7 +30,7 @@ import {
   ScriptRecord,
   SpeechSynthesizer,
 } from './types';
-import { RealWorkflowScriptGenerator } from './workflowClient';
+import { RealAzureOpenAiScriptGenerator } from './openaiScriptGenerator';
 
 export interface AppDependencies {
   config: ReturnType<typeof loadConfig>;
@@ -143,8 +144,12 @@ export function buildDefaultDependencies(): AppDependencies {
   const logger = createLogger();
   const jobStore = new FileJobStore(path.join(config.dataDir, 'job-store.json'));
   const scriptGenerator =
-    config.workflowTriggerUrl && config.workflowSharedSecret
-      ? new RealWorkflowScriptGenerator(config.workflowTriggerUrl, config.workflowSharedSecret)
+    config.azureOpenAiEndpoint && config.azureOpenAiDeployment
+      ? new RealAzureOpenAiScriptGenerator(
+          config.azureOpenAiEndpoint,
+          config.azureOpenAiDeployment,
+          config.azureOpenAiApiVersion,
+        )
       : new MockScriptGenerator();
   const speechSynthesizer =
     config.speechKey && config.speechRegion
@@ -266,17 +271,17 @@ export function createApp(overrides: Partial<AppDependencies> = {}) {
   });
 
   app.get('/readyz', async (_request, response) => {
-    const [blob, workflow, speech] = await Promise.all([
+    const [blob, scriptGeneratorReadiness, speech] = await Promise.all([
       blobStore.checkReadiness(),
       scriptGenerator.checkReadiness(),
       speechSynthesizer.checkReadiness(),
     ]);
-    const ok = blob.ok && workflow.ok && speech.ok;
+    const ok = blob.ok && scriptGeneratorReadiness.ok && speech.ok;
     response.status(ok ? 200 : 503).json({
       status: ok ? 'ready' : 'not_ready',
       dependencies: {
         storage: blob,
-        workflow,
+        scriptGenerator: scriptGeneratorReadiness,
         speech,
       },
     });
