@@ -4,11 +4,13 @@ import path from 'node:path';
 import express from 'express';
 import multer from 'multer';
 import { ZodError } from 'zod';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { createLogger } from './logger';
 import { AppConfig, loadConfig } from './config';
 import { AppError, isAppError, toErrorMessage } from './errors';
 import { buildInternalBlobName, MAX_UPLOAD_BYTES, validateUploadedFile } from './fileValidation';
 import { FileJobStore, InMemoryJobStore, JobStore } from './jobStore';
+import { buildMcpServer } from './mcpServer';
 import { MockScriptGenerator } from './mockWorkflow';
 import {
   agentUploadDocumentRequestSchema,
@@ -838,7 +840,10 @@ export function createApp(overrides: Partial<AppDependencies> = {}) {
   // route-specific parser mounted below ever runs.
   const defaultJsonParser = express.json({ limit: '2mb' });
   app.use((request, response, next) => {
-    if (request.path === '/api/agent/documents') {
+    // Both routes below get their own, larger JSON body parser further down (sized for
+    // base64-encoded document uploads), so they must be excluded here — otherwise this
+    // default 2mb parser would already consume/reject the request body first.
+    if (request.path === '/api/agent/documents' || request.path === '/mcp') {
       next();
       return;
     }
@@ -939,6 +944,64 @@ export function createApp(overrides: Partial<AppDependencies> = {}) {
   app.post('/api/agent/audio-jobs', agentApiKeyGate, audioJobCreateHandler);
   app.get('/api/agent/audio-jobs/:id', agentApiKeyGate, audioJobGetHandler);
   app.get('/api/agent/audio-jobs/:id/download-url', agentApiKeyGate, agentDownloadUrlHandler);
+
+  // MCP (Model Context Protocol) endpoint: lets a Copilot Studio agent's "Add MCP server"
+  // tool call the exact same seven operations as /api/agent/*, over the MCP Streamable HTTP
+  // transport instead of a custom connector. Gated by the same requireAgentApiKey check (the
+  // MCP client supplies X-Agent-Api-Key via Copilot Studio's "API key" auth option). Each tool
+  // call is dispatched, in-process, to the very same handler instances mounted above — see
+  // mcpServer.ts/mcpAdapter.ts — so validation, idempotency, and audit logging never diverge
+  // between the REST and MCP entry points.
+  const mcpToolHandlers = {
+    agentDocumentUploadHandler,
+    scriptCreateHandler,
+    scriptUpdateHandler,
+    scriptConfirmHandler,
+    audioJobCreateHandler,
+    audioJobGetHandler,
+    agentDownloadUrlHandler,
+  };
+
+  app.post('/mcp', agentApiKeyGate, agentDocumentJsonParser, async (request, response) => {
+    let mcpServerInstance: ReturnType<typeof buildMcpServer> | undefined;
+    let transport: StreamableHTTPServerTransport | undefined;
+    try {
+      mcpServerInstance = buildMcpServer(mcpToolHandlers);
+      transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+      await mcpServerInstance.connect(transport);
+      response.on('close', () => {
+        transport?.close();
+        mcpServerInstance?.close();
+      });
+      await transport.handleRequest(request, response, request.body);
+    } catch (error) {
+      logger.error({ error: toErrorMessage(error) }, 'mcp_request_failed');
+      if (!response.headersSent) {
+        response.status(500).json({
+          jsonrpc: '2.0',
+          error: { code: -32603, message: 'Internal server error' },
+          id: null,
+        });
+      }
+    }
+  });
+
+  // Stateless Streamable HTTP servers don't support GET (server-initiated SSE stream) or
+  // DELETE (explicit session termination) since there is no session to attach to or tear down.
+  app.get('/mcp', agentApiKeyGate, (_request, response) => {
+    response.status(405).json({
+      jsonrpc: '2.0',
+      error: { code: -32000, message: 'Method not allowed.' },
+      id: null,
+    });
+  });
+  app.delete('/mcp', agentApiKeyGate, (_request, response) => {
+    response.status(405).json({
+      jsonrpc: '2.0',
+      error: { code: -32000, message: 'Method not allowed.' },
+      id: null,
+    });
+  });
 
   app.get('/api/audio-jobs/:id/download', async (request, response, next) => {
     try {
