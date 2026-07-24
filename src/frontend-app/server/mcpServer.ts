@@ -175,7 +175,9 @@ export function buildMcpServer(handlers: McpToolHandlers): McpServer {
     {
       title: '生成音频',
       description:
-        '脚本必须已被 confirm_script 确认，才能调用本工具，使用两个中文神经语音生成双人对话音频。' +
+        '脚本必须已被 confirm_script 确认，才能调用本工具，使用主持人/嘉宾两个 Azure 神经语音' +
+        '（支持普通话 zh-CN / 粤语 yue-CN / 英语 en-US，具体音色名称参考 hostVoice/guestVoice 入参说明）' +
+        '生成双人对话音频。' +
         '这是一个异步任务：本工具立即返回 audio_pending 状态，需要之后调用 get_audio_job 轮询进度。',
       inputSchema: createAudioJobShape,
     },

@@ -50,8 +50,14 @@ export interface AudioJobDto {
   errorMessage?: string;
 }
 
+export interface VoiceLocaleOptionDto {
+  code: string;
+  label: string;
+}
+
 export interface VoiceOptionDto {
   name: string;
   label: string;
   role: 'host' | 'guest' | 'either';
+  locale: string;
 }

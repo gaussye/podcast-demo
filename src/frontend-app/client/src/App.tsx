@@ -8,10 +8,12 @@ import {
   saveScriptEdits,
   uploadDocument,
 } from './api';
-import { AudioJobDto, DocumentDto, ScriptDto, VoiceOptionDto } from './types';
+import { AudioJobDto, DocumentDto, ScriptDto, VoiceLocaleOptionDto, VoiceOptionDto } from './types';
 
 function App() {
   const [voices, setVoices] = useState<VoiceOptionDto[]>([]);
+  const [locales, setLocales] = useState<VoiceLocaleOptionDto[]>([]);
+  const [voiceLocale, setVoiceLocale] = useState('zh-CN');
   const [defaultHostVoice, setDefaultHostVoice] = useState('zh-CN-XiaoxiaoNeural');
   const [defaultGuestVoice, setDefaultGuestVoice] = useState('zh-CN-YunxiNeural');
 
@@ -43,6 +45,8 @@ function App() {
       try {
         const data = await fetchVoices();
         setVoices(data.voices);
+        setLocales(data.locales);
+        setVoiceLocale(data.defaultLocale);
         setDefaultHostVoice(data.defaultHostVoice);
         setDefaultGuestVoice(data.defaultGuestVoice);
         setHostVoice(data.defaultHostVoice);
@@ -52,6 +56,24 @@ function App() {
       }
     })();
   }, []);
+
+  const voicesForLocale = useMemo(
+    () => voices.filter((voice) => voice.locale === voiceLocale),
+    [voices, voiceLocale],
+  );
+
+  function handleVoiceLocaleChange(nextLocale: string) {
+    setVoiceLocale(nextLocale);
+    const options = voices.filter((voice) => voice.locale === nextLocale);
+    const nextHost = options.find((voice) => voice.role === 'host') ?? options[0];
+    const nextGuest = options.find((voice) => voice.role === 'guest') ?? options[1] ?? options[0];
+    if (nextHost) {
+      setHostVoice(nextHost.name);
+    }
+    if (nextGuest) {
+      setGuestVoice(nextGuest.name);
+    }
+  }
 
   useEffect(() => {
     if (!audioJob || audioJob.status !== 'audio_pending') {
@@ -217,14 +239,15 @@ function App() {
       <header className="header">
         <div>
           <p className="eyebrow">Podcast Studio</p>
-          <h1>文档转双人中文播客</h1>
+          <h1>文档转双人播客</h1>
           <p className="subtitle">
-            上传 PPTX / PDF → 生成双人脚本 → 明确确认 → 选择中文神经音色 → 合成并下载音频
+            上传 PPTX / PDF → 生成双人脚本 → 明确确认 → 选择普通话 / 粤语 / 英语神经音色 → 合成并下载音频
           </p>
         </div>
       </header>
 
       <main className="layout">
+        <div className="layout-left">
         <section className="panel">
           <div className="panel-header">
             <h2>1. 上传文档</h2>
@@ -373,18 +396,29 @@ function App() {
             </div>
           )}
         </section>
+        </div>
 
-        <section className="panel">
+        <section className="panel panel-right">
           <div className="panel-header">
             <h2>3. 选择音色并生成音频</h2>
             <span className="tag">Azure Speech / Mock</span>
           </div>
           {voicesError && <p className="error-text">{voicesError}</p>}
+          <label>
+            音频语言
+            <select value={voiceLocale} onChange={(event) => handleVoiceLocaleChange(event.target.value)}>
+              {locales.map((locale) => (
+                <option key={locale.code} value={locale.code}>
+                  {locale.label}
+                </option>
+              ))}
+            </select>
+          </label>
           <div className="form-grid">
             <label>
               主持人音色
               <select value={hostVoice} onChange={(event) => setHostVoice(event.target.value)}>
-                {voices.map((voice) => (
+                {voicesForLocale.map((voice) => (
                   <option key={voice.name} value={voice.name}>
                     {voice.label}
                   </option>
@@ -394,7 +428,7 @@ function App() {
             <label>
               嘉宾音色
               <select value={guestVoice} onChange={(event) => setGuestVoice(event.target.value)}>
-                {voices.map((voice) => (
+                {voicesForLocale.map((voice) => (
                   <option key={voice.name} value={voice.name}>
                     {voice.label}
                   </option>

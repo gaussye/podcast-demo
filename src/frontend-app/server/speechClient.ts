@@ -1,7 +1,13 @@
 import { createHash } from 'node:crypto';
 import * as speechsdk from 'microsoft-cognitiveservices-speech-sdk';
 import { AppError } from './errors';
-import { PodcastScript, ReadinessCheckResult, SpeechSynthesisInput, SpeechSynthesizer } from './types';
+import {
+  PodcastScript,
+  ReadinessCheckResult,
+  SpeechSynthesisInput,
+  SpeechSynthesizer,
+  VOICE_OPTIONS,
+} from './types';
 
 const globalWithMpegMode = globalThis as typeof globalThis & { MPEGMode?: unknown };
 if (!globalWithMpegMode.MPEGMode) {
@@ -63,9 +69,26 @@ export function splitTurnText(text: string, maxChars = MAX_TURN_CHARS): string[]
   return chunks;
 }
 
+// Resolves the SSML `xml:lang` for a voice: looked up from our curated `VOICE_OPTIONS` list
+// first (fast, always correct for every voice we expose in the UI), falling back to parsing
+// Azure's `<locale>-<ShortName>Neural` naming convention for any voice name that isn't in that
+// list (e.g. a custom override passed directly to the API). Getting this wrong doesn't
+// necessarily fail synthesis, but can cause mispronunciation — e.g. tagging a `yue-CN` or
+// `en-US` voice as `zh-CN` — so every locale (Mandarin/Cantonese/English) must resolve correctly.
+export function resolveVoiceLocale(voiceName: string): string {
+  const known = VOICE_OPTIONS.find((option) => option.name === voiceName);
+  if (known) {
+    return known.locale;
+  }
+
+  const derived = voiceName.match(/^([a-zA-Z]{2,3}-[A-Za-z]{2,4})-/);
+  return derived ? derived[1] : 'zh-CN';
+}
+
 export function buildSsml(voiceName: string, text: string): string {
+  const lang = resolveVoiceLocale(voiceName);
   return [
-    "<speak version='1.0' xml:lang='zh-CN'>",
+    `<speak version='1.0' xml:lang='${escapeXml(lang)}'>`,
     `<voice name="${escapeXml(voiceName)}">`,
     escapeXml(text),
     '</voice>',

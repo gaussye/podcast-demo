@@ -1,6 +1,6 @@
 import { config as loadDotEnv } from 'dotenv';
 import path from 'node:path';
-import { CHINESE_VOICE_OPTIONS } from './types';
+import { VOICE_OPTIONS } from './types';
 
 loadDotEnv();
 
@@ -39,8 +39,10 @@ export function loadConfig(): AppConfig {
     appInsightsConnectionString: process.env.APPINSIGHTS_CONNECTION_STRING?.trim() || undefined,
     agentApiKey: process.env.AGENT_API_KEY?.trim() || undefined,
     defaultHostVoice:
-      process.env.DEFAULT_HOST_VOICE?.trim() || CHINESE_VOICE_OPTIONS[0].name,
+      process.env.DEFAULT_HOST_VOICE?.trim() ||
+      VOICE_OPTIONS.find((voice) => voice.locale === 'zh-CN' && voice.role === 'host')!.name,
     defaultGuestVoice:
-      process.env.DEFAULT_GUEST_VOICE?.trim() || CHINESE_VOICE_OPTIONS[1].name,
+      process.env.DEFAULT_GUEST_VOICE?.trim() ||
+      VOICE_OPTIONS.find((voice) => voice.locale === 'zh-CN' && voice.role === 'guest')!.name,
   };
 }

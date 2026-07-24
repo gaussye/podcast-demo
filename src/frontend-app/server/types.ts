@@ -32,10 +32,21 @@ export interface PodcastScript {
   turns: ScriptTurn[];
 }
 
+// Audio language/accent for Azure Speech neural voices. Kept as a small closed set (rather than
+// exposing Azure's entire voice catalog) so the UI stays simple and every option is verified to
+// exist in the configured Speech region.
+export type VoiceLocale = 'zh-CN' | 'yue-CN' | 'en-US';
+
 export interface VoiceOption {
   name: string;
   label: string;
   role: 'host' | 'guest' | 'either';
+  locale: VoiceLocale;
+}
+
+export interface VoiceLocaleOption {
+  code: VoiceLocale;
+  label: string;
 }
 
 export interface BlobReference {
@@ -140,9 +151,32 @@ export interface BlobStore {
   checkReadiness(): Promise<ReadinessCheckResult>;
 }
 
-export const CHINESE_VOICE_OPTIONS: VoiceOption[] = [
-  { name: 'zh-CN-XiaoxiaoNeural', label: '晓晓（主持）', role: 'host' },
-  { name: 'zh-CN-YunxiNeural', label: '云希（嘉宾）', role: 'guest' },
-  { name: 'zh-CN-XiaochenNeural', label: '晓辰（通用）', role: 'either' },
-  { name: 'zh-CN-YunjianNeural', label: '云健（通用）', role: 'either' },
+// Verified present in the configured Speech region (westus2) via the
+// `cognitiveservices/voices/list` endpoint before being added here — never add a voice name
+// without confirming it actually exists in the deployed region, or synthesis will fail at runtime.
+export const VOICE_OPTIONS: VoiceOption[] = [
+  // 普通话 Mandarin
+  { name: 'zh-CN-XiaoxiaoNeural', label: '晓晓（主持）', role: 'host', locale: 'zh-CN' },
+  { name: 'zh-CN-YunxiNeural', label: '云希（嘉宾）', role: 'guest', locale: 'zh-CN' },
+  { name: 'zh-CN-XiaochenNeural', label: '晓辰（通用）', role: 'either', locale: 'zh-CN' },
+  { name: 'zh-CN-YunjianNeural', label: '云健（通用）', role: 'either', locale: 'zh-CN' },
+  // 粤语 Cantonese
+  { name: 'yue-CN-XiaoMinNeural', label: '晓敏（主持）', role: 'host', locale: 'yue-CN' },
+  { name: 'yue-CN-YunSongNeural', label: '云松（嘉宾）', role: 'guest', locale: 'yue-CN' },
+  // English
+  { name: 'en-US-JennyNeural', label: 'Jenny (Host)', role: 'host', locale: 'en-US' },
+  { name: 'en-US-GuyNeural', label: 'Guy (Guest)', role: 'guest', locale: 'en-US' },
+  { name: 'en-US-AriaNeural', label: 'Aria (Either)', role: 'either', locale: 'en-US' },
+  { name: 'en-US-DavisNeural', label: 'Davis (Either)', role: 'either', locale: 'en-US' },
 ];
+
+export const VOICE_LOCALES: VoiceLocaleOption[] = [
+  { code: 'zh-CN', label: '普通话' },
+  { code: 'yue-CN', label: '粤语' },
+  { code: 'en-US', label: 'English' },
+];
+
+export const DEFAULT_VOICE_LOCALE: VoiceLocale = 'zh-CN';
+
+/** Back-compat alias — kept in case anything outside this repo still imports the old name. */
+export const CHINESE_VOICE_OPTIONS = VOICE_OPTIONS.filter((option) => option.locale === 'zh-CN');

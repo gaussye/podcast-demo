@@ -1,4 +1,11 @@
-import { AudioJobDto, DocumentDto, ScriptDto, ScriptTurnDto, VoiceOptionDto } from './types';
+import {
+  AudioJobDto,
+  DocumentDto,
+  ScriptDto,
+  ScriptTurnDto,
+  VoiceLocaleOptionDto,
+  VoiceOptionDto,
+} from './types';
 
 interface ErrorResponse {
   error: {
@@ -73,6 +80,8 @@ export async function fetchVoices(): Promise<{
   voices: VoiceOptionDto[];
   defaultHostVoice: string;
   defaultGuestVoice: string;
+  defaultLocale: string;
+  locales: VoiceLocaleOptionDto[];
 }> {
   return requestJson('/api/voices');
 }

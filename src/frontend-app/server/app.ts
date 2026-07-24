@@ -26,12 +26,14 @@ import { buildPreviewText, extractTextFromDocument } from './textExtraction';
 import {
   AudioJobRecord,
   BlobStore,
-  CHINESE_VOICE_OPTIONS,
+  DEFAULT_VOICE_LOCALE,
   DocumentRecord,
   PodcastScript,
   ScriptGenerator,
   ScriptRecord,
   SpeechSynthesizer,
+  VOICE_LOCALES,
+  VOICE_OPTIONS,
 } from './types';
 import { RealAzureOpenAiScriptGenerator } from './openaiScriptGenerator';
 
@@ -875,7 +877,9 @@ export function createApp(overrides: Partial<AppDependencies> = {}) {
     response.json({
       defaultHostVoice: config.defaultHostVoice,
       defaultGuestVoice: config.defaultGuestVoice,
-      voices: CHINESE_VOICE_OPTIONS,
+      defaultLocale: DEFAULT_VOICE_LOCALE,
+      locales: VOICE_LOCALES,
+      voices: VOICE_OPTIONS,
     });
   });
 
