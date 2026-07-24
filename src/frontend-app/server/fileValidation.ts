@@ -5,6 +5,19 @@ import { UploadFileType } from './types';
 
 export const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
 
+// multer/busboy decode the multipart `filename="..."` header as latin1 by default (the historic,
+// pre-HTML5 multipart/form-data convention), but every modern browser actually writes that
+// filename as raw UTF-8 bytes. For any non-ASCII file name (e.g. Chinese/Cantonese) this mismatch
+// produces mojibake (each UTF-8 byte gets reinterpreted as one latin1 code point). Re-decoding the
+// bytes as latin1 -> utf8 undoes that mismatch. ASCII-only names are byte-identical in both
+// encodings, so this is a no-op for them. We only trust the re-decoded result when it doesn't
+// contain the unicode replacement character (meaning the byte sequence was valid UTF-8 all along);
+// otherwise we fall back to the original string so we never turn a working name into garbage.
+export function decodeUploadFileName(rawName: string): string {
+  const redecoded = Buffer.from(rawName, 'latin1').toString('utf8');
+  return redecoded.includes('\uFFFD') ? rawName : redecoded;
+}
+
 const PDF_MIME_TYPES = new Set(['application/pdf']);
 const PPTX_MIME_TYPES = new Set([
   'application/vnd.openxmlformats-officedocument.presentationml.presentation',

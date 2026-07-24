@@ -8,7 +8,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { createLogger } from './logger';
 import { AppConfig, loadConfig } from './config';
 import { AppError, isAppError, toErrorMessage } from './errors';
-import { buildInternalBlobName, MAX_UPLOAD_BYTES, validateUploadedFile } from './fileValidation';
+import { buildInternalBlobName, decodeUploadFileName, MAX_UPLOAD_BYTES, validateUploadedFile } from './fileValidation';
 import { FileJobStore, InMemoryJobStore, JobStore } from './jobStore';
 import { buildMcpServer } from './mcpServer';
 import { MockScriptGenerator } from './mockWorkflow';
@@ -396,9 +396,15 @@ async function synthesizeAudioJob(
       errorCode: isAppError(error) ? error.code : 'AUDIO_JOB_FAILED',
       errorMessage: message,
     }));
+    // Revert the document back to 'script_confirmed' (its pre-audio-job state) rather than
+    // 'failed': audio synthesis errors are frequently transient (Speech throttling, network
+    // blips) and the confirmed script is still perfectly valid. Audio job creation requires
+    // document.status === 'script_confirmed' (see createAudioJobCreateHandler), so leaving
+    // 'failed' here would permanently block every retry -- including a fresh request with a
+    // new requestId -- forcing the user to re-upload the whole document just to try again.
     await jobStore.updateDocument(audioJob.documentId, (document) => ({
       ...document,
-      status: 'failed',
+      status: 'script_confirmed',
       updatedAt: now(),
       errorCode: isAppError(error) ? error.code : 'AUDIO_JOB_FAILED',
       errorMessage: message,
@@ -541,9 +547,15 @@ function createScriptCreateHandler(dependencies: AppDependencies): RouteHandler 
           errorCode: isAppError(error) ? error.code : 'SCRIPT_GENERATION_FAILED',
           errorMessage: normalizeErrorMessage(toErrorMessage(error)),
         }));
+        // Deliberately do NOT flip the document's own status to 'failed' here: script
+        // generation failures are commonly transient (model rate limits/429s, momentary
+        // Azure OpenAI errors) and must stay retryable. `document.status === 'failed'` is
+        // reserved for permanent upload/extraction failures (see processDocumentUpload) and
+        // permanently blocks all future script-generation attempts for this document, so
+        // setting it here would brick an otherwise-fine document after one transient error.
+        // We still record the error on the document for diagnostics/audit visibility.
         await jobStore.updateDocument(document.id, (current) => ({
           ...current,
-          status: 'failed',
           updatedAt: now(),
           errorCode: isAppError(error) ? error.code : 'SCRIPT_GENERATION_FAILED',
           errorMessage: normalizeErrorMessage(toErrorMessage(error)),
@@ -906,7 +918,7 @@ export function createApp(overrides: Partial<AppDependencies> = {}) {
 
       const result = await processDocumentUpload(dependencies, {
         requestId,
-        originalFileName: request.file.originalname,
+        originalFileName: decodeUploadFileName(request.file.originalname),
         mimeType: request.file.mimetype,
         buffer: request.file.buffer,
       });

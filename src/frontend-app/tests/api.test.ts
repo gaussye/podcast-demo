@@ -8,18 +8,67 @@ import { createLogger } from '../server/logger';
 import { MockScriptGenerator } from '../server/mockWorkflow';
 import { MockSpeechSynthesizer } from '../server/speechClient';
 import { LocalDiskBlobStore } from '../server/storageClient';
+import {
+  PodcastScript,
+  ReadinessCheckResult,
+  ScriptGenerationInput,
+  ScriptGenerator,
+  SpeechSynthesisInput,
+  SpeechSynthesizer,
+} from '../server/types';
 
 const fixturesDir = path.join(process.cwd(), 'tests', 'fixtures');
 
-function createTestApp() {
+// Fails on its first call (simulating a transient error such as a model 429), then delegates to
+// the mock generator on every subsequent call -- used to prove a failed script-generation attempt
+// doesn't permanently poison the underlying document.
+class FailOnceScriptGenerator implements ScriptGenerator {
+  readonly mode = 'mock' as const;
+  private readonly delegate = new MockScriptGenerator();
+  private calls = 0;
+
+  async generateScript(input: ScriptGenerationInput): Promise<PodcastScript> {
+    this.calls += 1;
+    if (this.calls === 1) {
+      throw new Error('simulated transient script generation failure (e.g. model rate limit)');
+    }
+    return this.delegate.generateScript(input);
+  }
+
+  async checkReadiness(): Promise<ReadinessCheckResult> {
+    return { ok: true, mode: this.mode };
+  }
+}
+
+// Same idea, but for audio synthesis -- simulates a transient Azure Speech error on the first
+// synthesis attempt only.
+class FailOnceSpeechSynthesizer implements SpeechSynthesizer {
+  readonly mode = 'mock' as const;
+  private readonly delegate = new MockSpeechSynthesizer();
+  private calls = 0;
+
+  async synthesizeScript(input: SpeechSynthesisInput): Promise<Buffer> {
+    this.calls += 1;
+    if (this.calls === 1) {
+      throw new Error('simulated transient speech synthesis failure');
+    }
+    return this.delegate.synthesizeScript(input);
+  }
+
+  async checkReadiness(): Promise<ReadinessCheckResult> {
+    return { ok: true, mode: this.mode };
+  }
+}
+
+function createTestApp(overrides: { scriptGenerator?: ScriptGenerator; speechSynthesizer?: SpeechSynthesizer } = {}) {
   const testDataDir = path.join(process.cwd(), '.data', `vitest-${Date.now()}-${Math.random()}`);
   return {
     app: createApp({
       config: { ...loadConfig(), dataDir: testDataDir },
       logger: createLogger(),
       jobStore: new InMemoryJobStore(),
-      scriptGenerator: new MockScriptGenerator(),
-      speechSynthesizer: new MockSpeechSynthesizer(),
+      scriptGenerator: overrides.scriptGenerator ?? new MockScriptGenerator(),
+      speechSynthesizer: overrides.speechSynthesizer ?? new MockSpeechSynthesizer(),
       blobStore: new LocalDiskBlobStore(path.join(testDataDir, 'blobs')),
     }),
     testDataDir,
@@ -156,5 +205,77 @@ describe('api integration', () => {
     expect(download.body.length).toBeGreaterThan(0);
 
     await fs.rm(testDataDir, { recursive: true, force: true });
+  });
+
+  it('does not permanently poison a document after a transient script-generation failure', async () => {
+    const { app } = createTestApp({ scriptGenerator: new FailOnceScriptGenerator() });
+    const client = request(app);
+    const uploadResponse = await uploadFixture(client, 'sample.pptx', 'doc-retry-script-1');
+    const documentId = uploadResponse.body.document.id;
+
+    const failedAttempt = await client.post('/api/scripts').send({
+      documentId,
+      participantCount: 2,
+      targetDurationMinutes: 5,
+      style: '轻松讲解',
+      requestId: 'script-retry-1-attempt-1',
+    });
+    expect(failedAttempt.status).toBe(500);
+
+    // The document itself must remain retryable -- not flipped to a permanent 'failed' state --
+    // so a second attempt (a fresh requestId, exactly what the browser client generates on
+    // every click) succeeds against the same document.
+    const retryAttempt = await client.post('/api/scripts').send({
+      documentId,
+      participantCount: 2,
+      targetDurationMinutes: 5,
+      style: '轻松讲解',
+      requestId: 'script-retry-1-attempt-2',
+    });
+    expect(retryAttempt.status).toBe(201);
+    expect(retryAttempt.body.script.status).toBe('ready');
+  });
+
+  it('does not permanently poison a document after a transient audio-synthesis failure', async () => {
+    const { app } = createTestApp({ speechSynthesizer: new FailOnceSpeechSynthesizer() });
+    const client = request(app);
+    const uploadResponse = await uploadFixture(client, 'sample.pptx', 'doc-retry-audio-1');
+    const scriptResponse = await client.post('/api/scripts').send({
+      documentId: uploadResponse.body.document.id,
+      participantCount: 2,
+      targetDurationMinutes: 5,
+      style: '轻松讲解',
+      requestId: 'script-retry-audio-1',
+    });
+    await client
+      .post(`/api/scripts/${scriptResponse.body.script.id}/confirm`)
+      .send({ requestId: 'confirm-retry-audio-1' })
+      .expect(200);
+
+    const firstJob = await client.post('/api/audio-jobs').send({
+      documentId: uploadResponse.body.document.id,
+      scriptId: scriptResponse.body.script.id,
+      hostVoice: 'zh-CN-XiaoxiaoNeural',
+      guestVoice: 'zh-CN-YunxiNeural',
+      requestId: 'audio-retry-audio-1-attempt-1',
+    });
+
+    let failedJob = firstJob.body.audioJob;
+    for (let attempt = 0; attempt < 20 && failedJob.status === 'audio_pending'; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      failedJob = (await client.get(`/api/audio-jobs/${failedJob.id}`)).body.audioJob;
+    }
+    expect(failedJob.status).toBe('failed');
+
+    // Document must have reverted to 'script_confirmed' (not 'failed'), so a retry with a fresh
+    // requestId is accepted rather than rejected with SCRIPT_NOT_CONFIRMED.
+    const retryJob = await client.post('/api/audio-jobs').send({
+      documentId: uploadResponse.body.document.id,
+      scriptId: scriptResponse.body.script.id,
+      hostVoice: 'zh-CN-XiaoxiaoNeural',
+      guestVoice: 'zh-CN-YunxiNeural',
+      requestId: 'audio-retry-audio-1-attempt-2',
+    });
+    expect(retryJob.status).toBe(202);
   });
 });
