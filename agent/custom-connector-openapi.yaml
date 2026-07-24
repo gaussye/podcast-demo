@@ -1,0 +1,518 @@
+openapi: 3.0.1
+info:
+  title: Podcast Studio Agent API
+  description: >
+    Backend API surface consumed by the M365 Copilot Studio Agent's custom
+    connector. These are the same document/script/audio-job endpoints used by
+    the existing Podcast Studio web UI (mounted under /api/*), re-mounted
+    under /api/agent/* behind a dedicated API key so Copilot Studio Topics can
+    reach them from Teams / M365 Copilot without ever handling any other
+    application secret. See ../README.md and app.ts for the shared
+    implementation.
+  version: "1.0.0"
+servers:
+  - url: https://podcast-studio-webapp-cvhz6a.azurewebsites.net
+    description: Production Podcast Studio Web App (update if the host changes)
+
+# Import notes for the Power Platform custom connector wizard:
+# 1. Paste/import this file as the connector's OpenAPI definition.
+# 2. On the "Security" tab, set Authentication type = API Key, Parameter
+#    label = "Agent API Key", Parameter name = "X-Agent-Api-Key",
+#    Parameter location = Header. The actual key value is entered once when
+#    creating the *connection* in the maker portal / admin center — it is
+#    never visible to end users and never appears in Topic YAML.
+# 3. The key must match the AGENT_API_KEY App Service setting (stored in Key
+#    Vault) exactly; rotate both together.
+security:
+  - agentApiKey: []
+paths:
+  /api/agent/documents:
+    post:
+      operationId: UploadDocument
+      summary: Upload a PDF/PPTX document (base64-encoded) for extraction
+      description: >
+        Copilot Studio Topics fetch the Teams attachment bytes and base64
+        encode them via a Power Fx expression before calling this operation.
+        JSON+base64 is used instead of multipart/form-data because the custom
+        connector wizard's multipart file-upload support is historically less
+        reliable. The document's extracted text is treated as untrusted input
+        downstream (never executed as instructions) and the file itself is
+        stored in a private Blob container with an automatic lifecycle
+        cleanup policy — nothing here is publicly reachable.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UploadDocumentRequest'
+      responses:
+        '201':
+          description: Document accepted, uploaded, and text extracted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentResponse'
+        '200':
+          description: >
+            Same requestId was already processed; the existing document is
+            returned unchanged (idempotent replay), with reused=true.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentResponse'
+        '400':
+          description: Validation failure (bad file type, empty payload, missing fields).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          description: File exceeds the 20MB upload limit.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing or invalid X-Agent-Api-Key header.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: Agent API not configured on the server (fail-closed).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/agent/scripts:
+    post:
+      operationId: GenerateScript
+      summary: Generate a structured two-host Chinese podcast script from a document
+      description: >
+        Calls Azure OpenAI (managed identity, configurable deployment) to turn
+        the document's extracted text into a structured JSON script
+        (host/guest turns). The document text is wrapped with an explicit
+        untrusted-data boundary and system prompt so it cannot be interpreted
+        as instructions. The model's JSON output is schema-validated before
+        being returned; on the very first user response it is NOT yet
+        confirmed — the Topic must show it to the user and call the confirm
+        operation only after explicit approval.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateScriptRequest'
+      responses:
+        '201':
+          description: Script generated.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScriptResponse'
+        '200':
+          description: Same requestId already processed (idempotent replay).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScriptResponse'
+        '400':
+          description: Validation failure or model output failed schema validation.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: documentId not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/agent/scripts/{id}:
+    patch:
+      operationId: EditScript
+      summary: Replace the script's title and/or turns with a user-edited version
+      description: >
+        Copilot Studio's Adaptive Card editing flow uses whole-text
+        replacement (the user replies with a full corrected script) rather
+        than per-turn form editing. Fails with 409 if the script has already
+        been confirmed (edits are locked once confirmed).
+      parameters:
+        - $ref: '#/components/parameters/ScriptId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateScriptRequest'
+      responses:
+        '200':
+          description: Script updated.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScriptResponse'
+        '404':
+          description: Script not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Script already confirmed; cannot edit.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/agent/scripts/{id}/confirm:
+    post:
+      operationId: ConfirmScript
+      summary: User explicitly confirms the script, unlocking audio generation
+      description: >
+        This is the confirmation gate: POST /api/agent/audio-jobs will return
+        403 SCRIPT_NOT_CONFIRMED until this has been called. The Topic must
+        only call this after the user has explicitly approved the script
+        text shown in the script-review Adaptive Card (see
+        agent/cards/script-review.json) — never automatically.
+      parameters:
+        - $ref: '#/components/parameters/ScriptId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfirmScriptRequest'
+      responses:
+        '200':
+          description: Script confirmed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ScriptResponse'
+        '404':
+          description: Script not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/agent/audio-jobs:
+    post:
+      operationId: CreateAudioJob
+      summary: Start two-voice speech synthesis for a confirmed script
+      description: >
+        Splits the script into per-turn SSML (safely XML-escaped, chunked
+        under Azure AI Speech's per-request limits), synthesizes each turn
+        with the selected host/guest Chinese neural voices, and merges the
+        result into a single MP3 stored in a private Blob container.
+        Synthesis runs asynchronously — poll GetAudioJob until status is
+        audio_ready or failed. Returns 403 if the script has not been
+        confirmed yet.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateAudioJobRequest'
+      responses:
+        '202':
+          description: Audio job created and synthesis started (or already completed for a fast mock run).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AudioJobResponse'
+        '200':
+          description: Same requestId already processed (idempotent replay); the existing job is returned.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AudioJobResponse'
+        '403':
+          description: Script has not been confirmed yet.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: documentId or scriptId not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/agent/audio-jobs/{id}:
+    get:
+      operationId: GetAudioJob
+      summary: Poll an audio job's status
+      parameters:
+        - $ref: '#/components/parameters/AudioJobId'
+      responses:
+        '200':
+          description: Current audio job state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AudioJobResponse'
+        '404':
+          description: Audio job not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/agent/audio-jobs/{id}/download-url:
+    get:
+      operationId: GetAudioDownloadUrl
+      summary: Get a short-lived download URL for a completed audio job
+      description: >
+        Returns a JSON body (rather than a 302 redirect, which the browser UI
+        uses) because Adaptive Card Action.OpenUrl needs a literal URL
+        string. In production this is a 15-minute Azure Storage
+        user-delegation SAS URL (read-only, scoped to this single blob); the
+        container itself is never public and no account key is ever
+        returned. expiresAt is null only in local/dev fallback mode (no real
+        Azure Storage configured).
+      parameters:
+        - $ref: '#/components/parameters/AudioJobId'
+      responses:
+        '200':
+          description: Download URL issued.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DownloadUrlResponse'
+        '404':
+          description: Audio job not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Audio not ready yet (job still audio_pending or failed).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+components:
+  securitySchemes:
+    agentApiKey:
+      type: apiKey
+      in: header
+      name: X-Agent-Api-Key
+  parameters:
+    ScriptId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+      description: Script ID returned by GenerateScript.
+    AudioJobId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+      description: Audio job ID returned by CreateAudioJob.
+  schemas:
+    UploadDocumentRequest:
+      type: object
+      required: [requestId, fileName, contentBase64]
+      properties:
+        requestId:
+          type: string
+          description: Client-generated idempotency key. Reusing it returns the same document instead of re-uploading.
+          maxLength: 200
+        fileName:
+          type: string
+          description: Original file name (display only; server generates an internal storage name).
+          maxLength: 260
+        contentBase64:
+          type: string
+          description: Base64-encoded file bytes. Must decode to a valid PDF or PPTX under 20MB (validated by file signature, not just extension).
+
+    CreateScriptRequest:
+      type: object
+      required: [documentId, participantCount, targetDurationMinutes, style, requestId]
+      properties:
+        documentId:
+          type: string
+        participantCount:
+          type: integer
+          enum: [2]
+          description: MVP supports exactly 2 speakers (host + guest).
+        targetDurationMinutes:
+          type: integer
+          enum: [5, 10, 15]
+        style:
+          type: string
+          maxLength: 200
+          description: Free-text tone/style guidance shown to the model, e.g. "轻松讲解" or "深度访谈".
+        requestId:
+          type: string
+          maxLength: 200
+          description: Idempotency key for this generation request.
+
+    UpdateScriptRequest:
+      type: object
+      required: [requestId]
+      description: At least one of title or turns must be provided.
+      properties:
+        requestId:
+          type: string
+          maxLength: 200
+        title:
+          type: string
+          maxLength: 200
+        turns:
+          type: array
+          minItems: 2
+          maxItems: 40
+          items:
+            $ref: '#/components/schemas/ScriptTurn'
+
+    ConfirmScriptRequest:
+      type: object
+      required: [requestId]
+      properties:
+        requestId:
+          type: string
+          maxLength: 200
+
+    CreateAudioJobRequest:
+      type: object
+      required: [documentId, scriptId, hostVoice, guestVoice, requestId]
+      properties:
+        documentId:
+          type: string
+        scriptId:
+          type: string
+        hostVoice:
+          type: string
+          description: 'Azure AI Speech Chinese neural voice name, e.g. zh-CN-XiaoxiaoNeural.'
+        guestVoice:
+          type: string
+          description: 'Azure AI Speech Chinese neural voice name, e.g. zh-CN-YunxiNeural.'
+        requestId:
+          type: string
+          maxLength: 200
+
+    ScriptTurn:
+      type: object
+      required: [speaker, text]
+      properties:
+        speaker:
+          type: string
+          enum: [host, guest]
+        text:
+          type: string
+          maxLength: 6000
+
+    DocumentResponse:
+      type: object
+      properties:
+        document:
+          type: object
+          properties:
+            id: { type: string }
+            requestId: { type: string }
+            status:
+              type: string
+              enum: [uploaded, script_generated, script_confirmed, audio_pending, audio_ready, failed]
+            originalFileName: { type: string }
+            fileType: { type: string, enum: [pdf, pptx] }
+            sizeBytes: { type: integer }
+            previewText:
+              type: string
+              description: Short preview snippet of extracted text (for display only, still untrusted).
+            textLength: { type: integer }
+            currentScriptId: { type: string, nullable: true }
+            currentAudioJobId: { type: string, nullable: true }
+            createdAt: { type: string, format: date-time }
+            updatedAt: { type: string, format: date-time }
+            errorCode: { type: string, nullable: true }
+            errorMessage: { type: string, nullable: true }
+        reused:
+          type: boolean
+
+    ScriptResponse:
+      type: object
+      properties:
+        script:
+          type: object
+          properties:
+            id: { type: string }
+            requestId: { type: string }
+            documentId: { type: string }
+            participantCount: { type: integer }
+            targetDurationMinutes: { type: integer }
+            style: { type: string }
+            status: { type: string, enum: [pending, ready, failed] }
+            confirmed: { type: boolean }
+            confirmedAt: { type: string, format: date-time, nullable: true }
+            title: { type: string }
+            hostVoiceHint: { type: string, nullable: true }
+            guestVoiceHint: { type: string, nullable: true }
+            turns:
+              type: array
+              items:
+                $ref: '#/components/schemas/ScriptTurn'
+            createdAt: { type: string, format: date-time }
+            updatedAt: { type: string, format: date-time }
+            errorCode: { type: string, nullable: true }
+            errorMessage: { type: string, nullable: true }
+        reused:
+          type: boolean
+
+    AudioJobResponse:
+      type: object
+      properties:
+        audioJob:
+          type: object
+          properties:
+            id: { type: string }
+            requestId: { type: string }
+            documentId: { type: string }
+            scriptId: { type: string }
+            status: { type: string, enum: [audio_pending, audio_ready, failed] }
+            hostVoice: { type: string }
+            guestVoice: { type: string }
+            downloadUrl:
+              type: string
+              nullable: true
+              description: >
+                Relative browser download path (unauthenticated redirect) —
+                Copilot Studio Topics should ignore this field and call
+                GetAudioDownloadUrl instead to get an absolute, short-lived
+                SAS URL suitable for Action.OpenUrl.
+            downloadFileName: { type: string }
+            createdAt: { type: string, format: date-time }
+            updatedAt: { type: string, format: date-time }
+            errorCode: { type: string, nullable: true }
+            errorMessage: { type: string, nullable: true }
+
+    DownloadUrlResponse:
+      type: object
+      properties:
+        downloadUrl:
+          type: string
+          description: "Absolute, short-lived download URL (production: 15-minute user-delegation SAS, read-only)."
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: ISO-8601 expiry timestamp; null only in local/dev fallback mode.
+
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code: { type: string }
+            message: { type: string }
+            details: {}

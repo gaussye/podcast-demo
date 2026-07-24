@@ -1,0 +1,38 @@
+{
+  "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+  "type": "AdaptiveCard",
+  "version": "1.5",
+  "$comment": "Generic error card used by error-handling.md whenever a connector action returns 4xx/5xx. Bind errorCode/errorMessage directly from the connector response's error.code/error.message fields (see ErrorResponse schema in custom-connector-openapi.yaml). retryAction/retryData let the Topic wire the button back to whichever action just failed (e.g. re-submit the same operation with the same idempotency requestId, which is safe to retry).",
+  "body": [
+    {
+      "type": "TextBlock",
+      "text": "⚠️ 出现问题",
+      "weight": "Bolder",
+      "size": "Medium",
+      "color": "Attention",
+      "wrap": true
+    },
+    {
+      "type": "TextBlock",
+      "text": "${errorMessage}",
+      "wrap": true
+    },
+    {
+      "type": "TextBlock",
+      "text": "错误代码：${errorCode}",
+      "wrap": true,
+      "isSubtle": true,
+      "size": "Small"
+    }
+  ],
+  "actions": [
+    {
+      "type": "Action.Submit",
+      "title": "🔁 重试",
+      "data": {
+        "action": "${retryAction}",
+        "retryData": "${retryData}"
+      }
+    }
+  ]
+}

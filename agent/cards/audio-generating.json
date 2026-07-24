@@ -1,0 +1,28 @@
+{
+  "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+  "type": "AdaptiveCard",
+  "version": "1.5",
+  "$comment": "Shown immediately after POST /api/agent/audio-jobs returns 202/200 with status=audio_pending. The generate-audio.md Topic should poll GET /api/agent/audio-jobs/{id} on an interval (e.g. every 3-5s, capped at a reasonable max wait) and, once status becomes audio_ready, call GetAudioDownloadUrl and post the download-ready card as a NEW message (Adaptive Cards cannot be updated in place from a Topic loop in all Copilot Studio channels, so a fresh message is the reliable approach). If status becomes 'failed', post the error-generic card instead using audioJob.errorCode/errorMessage.",
+  "body": [
+    {
+      "type": "TextBlock",
+      "text": "⏳ 正在生成音频…",
+      "weight": "Bolder",
+      "size": "Medium",
+      "wrap": true
+    },
+    {
+      "type": "TextBlock",
+      "text": "已提交语音合成任务，正在按对话轮次分段合成并合并为 MP3，请稍候，完成后我会发送下载链接。",
+      "wrap": true,
+      "isSubtle": true
+    },
+    {
+      "type": "FactSet",
+      "facts": [
+        { "title": "任务 ID", "value": "${audioJobId}" },
+        { "title": "状态", "value": "audio_pending" }
+      ]
+    }
+  ]
+}

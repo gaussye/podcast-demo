@@ -1,0 +1,28 @@
+{
+  "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+  "type": "AdaptiveCard",
+  "version": "1.5",
+  "$comment": "Shown once GET /api/agent/audio-jobs/{id} reports status=audio_ready and the Topic has called GetAudioDownloadUrl. downloadUrl is an absolute, short-lived (15-minute) user-delegation SAS URL in production, or a local/dev fallback URL with no real expiry. expiresAtDisplay should be pre-formatted by the Topic (e.g. 'HH:mm' local time) from expiresAt, since Adaptive Cards has no built-in relative-time formatting for arbitrary ISO strings across all renderers.",
+  "body": [
+    {
+      "type": "TextBlock",
+      "text": "✅ 音频已生成完成",
+      "weight": "Bolder",
+      "size": "Medium",
+      "wrap": true
+    },
+    {
+      "type": "TextBlock",
+      "text": "点击下方按钮下载 MP3 文件。下载链接为短期授权链接（约 15 分钟内有效，${expiresAtDisplay} 后失效），过期后请回复“重新获取下载链接”。",
+      "wrap": true,
+      "isSubtle": true
+    }
+  ],
+  "actions": [
+    {
+      "type": "Action.OpenUrl",
+      "title": "⬇️ 下载 MP3",
+      "url": "${downloadUrl}"
+    }
+  ]
+}

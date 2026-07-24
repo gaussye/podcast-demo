@@ -1,0 +1,73 @@
+{
+  "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+  "type": "AdaptiveCard",
+  "version": "1.5",
+  "$comment": "Shown by the upload.md Topic after POST /api/agent/documents succeeds. Bind fields from the DocumentResponse.document object returned by the UploadDocument connector action. Uses Adaptive Card Templating syntax (${...}) so Copilot Studio can bind Topic variables directly.",
+  "body": [
+    {
+      "type": "TextBlock",
+      "text": "📄 文档已上传并完成提取",
+      "weight": "Bolder",
+      "size": "Medium",
+      "wrap": true
+    },
+    {
+      "type": "FactSet",
+      "facts": [
+        { "title": "文件名", "value": "${originalFileName}" },
+        { "title": "文件类型", "value": "${fileType}" },
+        { "title": "文本长度", "value": "${textLength} 字" }
+      ]
+    },
+    {
+      "type": "TextBlock",
+      "text": "**内容预览**（仅供参考，来自文档的原始文本，尚未经过任何指令解释）：",
+      "wrap": true,
+      "spacing": "Medium"
+    },
+    {
+      "type": "TextBlock",
+      "text": "${previewText}",
+      "wrap": true,
+      "isSubtle": true,
+      "maxLines": 6
+    },
+    {
+      "type": "TextBlock",
+      "text": "接下来请选择目标时长和风格，我会为你生成双人对谈脚本。",
+      "wrap": true,
+      "spacing": "Medium"
+    },
+    {
+      "type": "Input.ChoiceSet",
+      "id": "targetDurationMinutes",
+      "label": "目标时长",
+      "style": "compact",
+      "value": "10",
+      "choices": [
+        { "title": "5 分钟", "value": "5" },
+        { "title": "10 分钟", "value": "10" },
+        { "title": "15 分钟", "value": "15" }
+      ]
+    },
+    {
+      "type": "Input.Text",
+      "id": "style",
+      "label": "风格/语气（例如：轻松讲解、深度访谈）",
+      "value": "轻松讲解",
+      "maxLength": 200,
+      "isRequired": true,
+      "errorMessage": "请填写风格描述。"
+    }
+  ],
+  "actions": [
+    {
+      "type": "Action.Submit",
+      "title": "生成脚本",
+      "data": {
+        "action": "generateScript",
+        "documentId": "${documentId}"
+      }
+    }
+  ]
+}

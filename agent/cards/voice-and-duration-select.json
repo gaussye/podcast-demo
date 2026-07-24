@@ -1,0 +1,61 @@
+{
+  "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+  "type": "AdaptiveCard",
+  "version": "1.5",
+  "$comment": "Shown by the generate-audio.md Topic immediately after script confirmation (POST /api/agent/scripts/{id}/confirm returns 200). Voice choice values must match CHINESE_VOICE_OPTIONS names from GET /api/voices (zh-CN-XiaoxiaoNeural etc.) — the Topic should fetch that list once and keep it in an Environment Variable / Topic variable rather than hardcoding it here, so new voices don't require a card update.",
+  "body": [
+    {
+      "type": "TextBlock",
+      "text": "🔊 选择主持人 / 嘉宾声音",
+      "weight": "Bolder",
+      "size": "Medium",
+      "wrap": true
+    },
+    {
+      "type": "TextBlock",
+      "text": "脚本已确认，接下来生成音频（这会调用 Azure AI Speech，按对话轮次分段合成后自动合并为一个 MP3 文件）。",
+      "wrap": true,
+      "isSubtle": true
+    },
+    {
+      "type": "Input.ChoiceSet",
+      "id": "hostVoice",
+      "label": "主持人声音",
+      "style": "compact",
+      "value": "zh-CN-XiaoxiaoNeural",
+      "isRequired": true,
+      "errorMessage": "请选择主持人声音。",
+      "choices": [
+        { "title": "晓晓（主持）", "value": "zh-CN-XiaoxiaoNeural" },
+        { "title": "晓辰（通用）", "value": "zh-CN-XiaochenNeural" },
+        { "title": "云健（通用）", "value": "zh-CN-YunjianNeural" }
+      ]
+    },
+    {
+      "type": "Input.ChoiceSet",
+      "id": "guestVoice",
+      "label": "嘉宾声音",
+      "style": "compact",
+      "value": "zh-CN-YunxiNeural",
+      "isRequired": true,
+      "errorMessage": "请选择嘉宾声音。",
+      "choices": [
+        { "title": "云希（嘉宾）", "value": "zh-CN-YunxiNeural" },
+        { "title": "晓辰（通用）", "value": "zh-CN-XiaochenNeural" },
+        { "title": "云健（通用）", "value": "zh-CN-YunjianNeural" }
+      ]
+    }
+  ],
+  "actions": [
+    {
+      "type": "Action.Submit",
+      "title": "生成音频",
+      "style": "positive",
+      "data": {
+        "action": "createAudioJob",
+        "documentId": "${documentId}",
+        "scriptId": "${scriptId}"
+      }
+    }
+  ]
+}

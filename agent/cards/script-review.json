@@ -1,0 +1,56 @@
+{
+  "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+  "type": "AdaptiveCard",
+  "version": "1.5",
+  "$comment": "Shown by the script-review.md Topic after POST /api/agent/scripts (or PATCH /api/agent/scripts/{id}) succeeds. scriptText should be pre-formatted by the Topic as '主持人：...\\n嘉宾：...\\n' turns joined from ScriptResponse.script.turns, since Adaptive Cards cannot render a JSON array directly. Editing uses whole-text replacement: the user edits the multi-line Input.Text and resubmits, which the Topic maps to PATCH turns (splitting lines back into turns by the '主持人：'/'嘉宾：' prefix) rather than a per-turn form.",
+  "body": [
+    {
+      "type": "TextBlock",
+      "text": "🎙️ 脚本已生成：${title}",
+      "weight": "Bolder",
+      "size": "Medium",
+      "wrap": true
+    },
+    {
+      "type": "TextBlock",
+      "text": "请仔细阅读下方对谈脚本。确认无误后点击“确认脚本”；如需修改，直接编辑下方文本框后点击“保存修改”。",
+      "wrap": true,
+      "isSubtle": true
+    },
+    {
+      "type": "Input.Text",
+      "id": "scriptText",
+      "isMultiline": true,
+      "value": "${scriptText}",
+      "label": "对谈脚本（主持人 / 嘉宾交替）",
+      "maxLength": 12000
+    }
+  ],
+  "actions": [
+    {
+      "type": "Action.Submit",
+      "title": "✅ 确认脚本",
+      "style": "positive",
+      "data": {
+        "action": "confirmScript",
+        "scriptId": "${scriptId}"
+      }
+    },
+    {
+      "type": "Action.Submit",
+      "title": "💾 保存修改",
+      "data": {
+        "action": "editScript",
+        "scriptId": "${scriptId}"
+      }
+    },
+    {
+      "type": "Action.Submit",
+      "title": "🔁 重新生成",
+      "data": {
+        "action": "regenerateScript",
+        "documentId": "${documentId}"
+      }
+    }
+  ]
+}
