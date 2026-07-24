@@ -3,8 +3,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import multer from 'multer';
+import { ZodError } from 'zod';
 import { createLogger } from './logger';
-import { loadConfig } from './config';
+import { AppConfig, loadConfig } from './config';
 import { AppError, isAppError, toErrorMessage } from './errors';
 import { buildInternalBlobName, MAX_UPLOAD_BYTES, validateUploadedFile } from './fileValidation';
 import { FileJobStore, InMemoryJobStore, JobStore } from './jobStore';
@@ -18,7 +19,7 @@ import {
   updateScriptRequestSchema,
 } from './schemas';
 import { MockSpeechSynthesizer, RealAzureSpeechSynthesizer } from './speechClient';
-import { LocalDiskBlobStore, RealAzureBlobStore } from './storageClient';
+import { LocalDiskBlobStore, RealAzureBlobStore, USER_DELEGATION_SAS_TTL_MS } from './storageClient';
 import { buildPreviewText, extractTextFromDocument } from './textExtraction';
 import {
   AudioJobRecord,
@@ -48,6 +49,53 @@ const upload = multer({
     files: 1,
   },
 });
+
+// Base64-encoded documents inflate ~33% over their raw byte size, plus JSON envelope overhead.
+// This dedicated parser (used only for POST /api/agent/documents) is sized for that, while the
+// default express.json() below stays at a small, safe limit for every other JSON route.
+const agentDocumentJsonParser = express.json({
+  limit: Math.ceil((MAX_UPLOAD_BYTES * 4) / 3) + 64 * 1024,
+});
+
+function timingSafeStringsEqual(a: string, b: string): boolean {
+  const bufferA = Buffer.from(a);
+  const bufferB = Buffer.from(b);
+  if (bufferA.length !== bufferB.length) {
+    // Still perform a dummy comparison of equal length so a mismatched length doesn't
+    // return measurably faster than a mismatched value.
+    crypto.timingSafeEqual(bufferA, bufferA);
+    return false;
+  }
+
+  return crypto.timingSafeEqual(bufferA, bufferB);
+}
+
+// Gates every /api/agent/* route used by the M365 Copilot Studio Agent's custom connector.
+// Fails closed (503) when no key is configured, rather than silently allowing anonymous
+// access — this endpoint group must never be reachable without an explicit, deliberately
+// configured secret.
+function requireAgentApiKey(config: AppConfig) {
+  return (request: express.Request, _response: express.Response, next: express.NextFunction) => {
+    if (!config.agentApiKey) {
+      next(
+        new AppError(
+          503,
+          'AGENT_API_NOT_CONFIGURED',
+          'M365 Copilot Agent 接口尚未配置 API Key，暂不可用。',
+        ),
+      );
+      return;
+    }
+
+    const provided = request.header('X-Agent-Api-Key');
+    if (!provided || !timingSafeStringsEqual(provided, config.agentApiKey)) {
+      next(new AppError(401, 'AGENT_API_KEY_INVALID', '缺少或无效的 X-Agent-Api-Key 请求头。'));
+      return;
+    }
+
+    next();
+  };
+}
 
 function now(): string {
   return new Date().toISOString();
@@ -169,6 +217,117 @@ export function buildDefaultDependencies(): AppDependencies {
   };
 }
 
+interface DocumentUploadInput {
+  requestId: string;
+  originalFileName: string;
+  mimeType: string;
+  buffer: Buffer;
+}
+
+interface DocumentUploadResult {
+  document: DocumentRecord;
+  reused: boolean;
+}
+
+// Shared by both the browser's multipart POST /api/documents and the M365 Copilot Agent's
+// base64-JSON POST /api/agent/documents, so the two entry points never diverge in validation,
+// storage, or text-extraction behavior — the exact same untrusted-input handling applies
+// regardless of how the bytes arrived.
+async function processDocumentUpload(
+  dependencies: AppDependencies,
+  input: DocumentUploadInput,
+): Promise<DocumentUploadResult> {
+  const { blobStore, jobStore, logger } = dependencies;
+  const { requestId, originalFileName, mimeType, buffer } = input;
+
+  const existingByRequestId = await jobStore.getDocumentByRequestId(requestId);
+  if (existingByRequestId) {
+    return { document: existingByRequestId, reused: true };
+  }
+
+  const fileType = await validateUploadedFile(originalFileName, mimeType, buffer);
+  const documentId = newId('doc');
+  const createdAt = now();
+  const created = await jobStore.createDocumentIfAbsent(requestId, {
+    id: documentId,
+    requestId,
+    status: 'uploaded',
+    originalFileName,
+    fileType,
+    sizeBytes: buffer.length,
+    extractedText: '',
+    previewText: '',
+    createdAt,
+    updatedAt: createdAt,
+  });
+
+  if (!created.created) {
+    return { document: created.record, reused: true };
+  }
+
+  logger.info(
+    {
+      event: 'upload_received',
+      documentId,
+      requestId,
+      fileType,
+      sizeBytes: buffer.length,
+    },
+    'upload_received',
+  );
+
+  try {
+    const storage = await blobStore.writeBuffer(
+      'documents',
+      buildInternalBlobName(documentId, fileType),
+      buffer,
+      mimeType,
+    );
+    const extractedText = await extractTextFromDocument(fileType, buffer);
+    const previewText = buildPreviewText(extractedText);
+
+    const updated = await jobStore.updateDocument(documentId, (document) => ({
+      ...document,
+      storage,
+      extractedText,
+      previewText,
+      updatedAt: now(),
+      status: 'uploaded',
+      errorCode: undefined,
+      errorMessage: undefined,
+    }));
+
+    logger.info(
+      {
+        event: 'upload_succeeded',
+        documentId,
+        textLength: extractedText.length,
+      },
+      'upload_succeeded',
+    );
+
+    return { document: updated, reused: false };
+  } catch (error) {
+    await jobStore.updateDocument(documentId, (document) => ({
+      ...document,
+      status: 'failed',
+      updatedAt: now(),
+      errorCode: isAppError(error) ? error.code : 'DOCUMENT_PROCESSING_FAILED',
+      errorMessage: normalizeErrorMessage(toErrorMessage(error)),
+    }));
+    logger.error(
+      {
+        event: 'upload_failed',
+        documentId,
+        requestId,
+        error: normalizeErrorMessage(toErrorMessage(error)),
+      },
+      'upload_failed',
+    );
+    throw error;
+  }
+}
+
 async function synthesizeAudioJob(
   dependencies: AppDependencies,
   audioJob: AudioJobRecord,
@@ -253,157 +412,23 @@ async function synthesizeAudioJob(
   }
 }
 
-export function createApp(overrides: Partial<AppDependencies> = {}) {
-  const defaults = buildDefaultDependencies();
-  const dependencies: AppDependencies = {
-    ...defaults,
-    ...overrides,
-  };
+type RouteHandler = (
+  request: express.Request,
+  response: express.Response,
+  next: express.NextFunction,
+) => Promise<void>;
 
-  const { blobStore, config, jobStore, logger, scriptGenerator, speechSynthesizer } =
-    dependencies;
-  const app = express();
+// The following `create*Handler` factories hold the core business logic for scripts and audio
+// jobs. Each is mounted twice by createApp(): once under the plain, unauthenticated /api/*
+// prefix used by the browser web app, and once under /api/agent/* (behind requireAgentApiKey)
+// used by the M365 Copilot Studio Agent's custom connector. This keeps validation, idempotency,
+// prompt-injection defenses, and audit logging identical across both entry points — nothing is
+// reimplemented or allowed to drift between them.
 
-  app.use(express.json({ limit: '2mb' }));
+function createScriptCreateHandler(dependencies: AppDependencies): RouteHandler {
+  const { jobStore, logger, scriptGenerator } = dependencies;
 
-  app.get('/healthz', (_request, response) => {
-    response.json({ status: 'ok' });
-  });
-
-  app.get('/readyz', async (_request, response) => {
-    const [blob, scriptGeneratorReadiness, speech] = await Promise.all([
-      blobStore.checkReadiness(),
-      scriptGenerator.checkReadiness(),
-      speechSynthesizer.checkReadiness(),
-    ]);
-    const ok = blob.ok && scriptGeneratorReadiness.ok && speech.ok;
-    response.status(ok ? 200 : 503).json({
-      status: ok ? 'ready' : 'not_ready',
-      dependencies: {
-        storage: blob,
-        scriptGenerator: scriptGeneratorReadiness,
-        speech,
-      },
-    });
-  });
-
-  app.get('/api/voices', (_request, response) => {
-    response.json({
-      defaultHostVoice: config.defaultHostVoice,
-      defaultGuestVoice: config.defaultGuestVoice,
-      voices: CHINESE_VOICE_OPTIONS,
-    });
-  });
-
-  app.post('/api/documents', upload.single('file'), async (request, response, next) => {
-    try {
-      const requestId = String(request.body.requestId ?? '').trim();
-      if (!requestId) {
-        throw new AppError(400, 'REQUEST_ID_REQUIRED', '上传请求必须提供 requestId。');
-      }
-
-      const existing = await jobStore.getDocumentByRequestId(requestId);
-      if (existing) {
-        response.json({ document: serializeDocument(existing), reused: true });
-        return;
-      }
-
-      if (!request.file) {
-        throw new AppError(400, 'UPLOAD_FILE_REQUIRED', '请选择一个 PDF 或 PPTX 文件。');
-      }
-
-      const fileType = await validateUploadedFile(
-        request.file.originalname,
-        request.file.mimetype,
-        request.file.buffer,
-      );
-      const documentId = newId('doc');
-      const createdAt = now();
-      const created = await jobStore.createDocumentIfAbsent(requestId, {
-        id: documentId,
-        requestId,
-        status: 'uploaded',
-        originalFileName: request.file.originalname,
-        fileType,
-        sizeBytes: request.file.size,
-        extractedText: '',
-        previewText: '',
-        createdAt,
-        updatedAt: createdAt,
-      });
-
-      if (!created.created) {
-        response.json({ document: serializeDocument(created.record), reused: true });
-        return;
-      }
-
-      logger.info(
-        {
-          event: 'upload_received',
-          documentId,
-          requestId,
-          fileType,
-          sizeBytes: request.file.size,
-        },
-        'upload_received',
-      );
-
-      try {
-        const storage = await blobStore.writeBuffer(
-          'documents',
-          buildInternalBlobName(documentId, fileType),
-          request.file.buffer,
-          request.file.mimetype,
-        );
-        const extractedText = await extractTextFromDocument(fileType, request.file.buffer);
-        const previewText = buildPreviewText(extractedText);
-
-        const updated = await jobStore.updateDocument(documentId, (document) => ({
-          ...document,
-          storage,
-          extractedText,
-          previewText,
-          updatedAt: now(),
-          status: 'uploaded',
-          errorCode: undefined,
-          errorMessage: undefined,
-        }));
-
-        logger.info(
-          {
-            event: 'upload_succeeded',
-            documentId,
-            textLength: extractedText.length,
-          },
-          'upload_succeeded',
-        );
-
-        response.status(201).json({ document: serializeDocument(updated) });
-      } catch (error) {
-        await jobStore.updateDocument(documentId, (document) => ({
-          ...document,
-          status: 'failed',
-          updatedAt: now(),
-          errorCode: isAppError(error) ? error.code : 'DOCUMENT_PROCESSING_FAILED',
-          errorMessage: normalizeErrorMessage(toErrorMessage(error)),
-        }));
-        logger.error(
-          {
-            event: 'upload_failed',
-            documentId,
-            requestId,
-            error: normalizeErrorMessage(toErrorMessage(error)),
-          },
-          'upload_failed',
-        );
-        throw error;
-      }
-    } catch (error) {
-      next(error);
-    }
-  });
-
-  app.post('/api/scripts', async (request, response, next) => {
+  return async (request, response, next) => {
     try {
       const input = createScriptRequestSchema.parse(request.body);
       const existing = await jobStore.getScriptByRequestId(input.requestId);
@@ -533,9 +558,13 @@ export function createApp(overrides: Partial<AppDependencies> = {}) {
     } catch (error) {
       next(error);
     }
-  });
+  };
+}
 
-  app.patch('/api/scripts/:id', async (request, response, next) => {
+function createScriptUpdateHandler(dependencies: AppDependencies): RouteHandler {
+  const { jobStore, logger } = dependencies;
+
+  return async (request, response, next) => {
     try {
       const input = updateScriptRequestSchema.parse(request.body);
       const mutationTarget = await jobStore.getMutationTarget('script:update', input.requestId);
@@ -547,7 +576,7 @@ export function createApp(overrides: Partial<AppDependencies> = {}) {
         }
       }
 
-      const script = await jobStore.getScript(request.params.id);
+      const script = await jobStore.getScript(String(request.params.id));
       if (!script) {
         throw new AppError(404, 'SCRIPT_NOT_FOUND', '找不到对应脚本。');
       }
@@ -577,9 +606,13 @@ export function createApp(overrides: Partial<AppDependencies> = {}) {
     } catch (error) {
       next(error);
     }
-  });
+  };
+}
 
-  app.post('/api/scripts/:id/confirm', async (request, response, next) => {
+function createScriptConfirmHandler(dependencies: AppDependencies): RouteHandler {
+  const { jobStore, logger } = dependencies;
+
+  return async (request, response, next) => {
     try {
       const input = confirmScriptRequestSchema.parse(request.body);
       const mutationTarget = await jobStore.getMutationTarget('script:confirm', input.requestId);
@@ -591,7 +624,7 @@ export function createApp(overrides: Partial<AppDependencies> = {}) {
         }
       }
 
-      const script = await jobStore.getScript(request.params.id);
+      const script = await jobStore.getScript(String(request.params.id));
       if (!script) {
         throw new AppError(404, 'SCRIPT_NOT_FOUND', '找不到对应脚本。');
       }
@@ -625,9 +658,13 @@ export function createApp(overrides: Partial<AppDependencies> = {}) {
     } catch (error) {
       next(error);
     }
-  });
+  };
+}
 
-  app.post('/api/audio-jobs', async (request, response, next) => {
+function createAudioJobCreateHandler(dependencies: AppDependencies): RouteHandler {
+  const { jobStore, logger } = dependencies;
+
+  return async (request, response, next) => {
     try {
       const input = createAudioJobRequestSchema.parse(request.body);
       const existing = await jobStore.getAudioJobByRequestId(input.requestId);
@@ -682,11 +719,15 @@ export function createApp(overrides: Partial<AppDependencies> = {}) {
     } catch (error) {
       next(error);
     }
-  });
+  };
+}
 
-  app.get('/api/audio-jobs/:id', async (request, response, next) => {
+function createAudioJobGetHandler(dependencies: AppDependencies): RouteHandler {
+  const { jobStore } = dependencies;
+
+  return async (request, response, next) => {
     try {
-      const audioJob = await jobStore.getAudioJob(request.params.id);
+      const audioJob = await jobStore.getAudioJob(String(request.params.id));
       if (!audioJob) {
         throw new AppError(404, 'AUDIO_JOB_NOT_FOUND', '找不到对应音频任务。');
       }
@@ -695,7 +736,209 @@ export function createApp(overrides: Partial<AppDependencies> = {}) {
     } catch (error) {
       next(error);
     }
+  };
+}
+
+// Only used by the M365 Copilot Studio Agent (POST /api/agent/documents): decodes the base64
+// body and hands it to the same processDocumentUpload() pipeline the browser's multipart route
+// uses, so file-type/signature validation, private storage, and text extraction are identical.
+function createAgentDocumentUploadHandler(dependencies: AppDependencies): RouteHandler {
+  return async (request, response, next) => {
+    try {
+      const input = agentUploadDocumentRequestSchema.parse(request.body);
+      const buffer = Buffer.from(input.contentBase64, 'base64');
+      if (buffer.length === 0) {
+        throw new AppError(400, 'UPLOAD_EMPTY', '上传文件不能为空。');
+      }
+      if (buffer.length > MAX_UPLOAD_BYTES) {
+        throw new AppError(
+          413,
+          'UPLOAD_TOO_LARGE',
+          `文件大小不能超过 ${MAX_UPLOAD_BYTES / (1024 * 1024)}MB。`,
+        );
+      }
+
+      const result = await processDocumentUpload(dependencies, {
+        requestId: input.requestId,
+        originalFileName: input.fileName,
+        // Base64 JSON uploads carry no browser-supplied MIME type; validateUploadedFile()
+        // falls back to the file's own magic-byte signature, which is what actually gates
+        // acceptance, so a generic placeholder here is safe.
+        mimeType: 'application/octet-stream',
+        buffer,
+      });
+      response
+        .status(result.reused ? 200 : 201)
+        .json({ document: serializeDocument(result.document), reused: result.reused });
+    } catch (error) {
+      next(error);
+    }
+  };
+}
+
+// Only used by the M365 Copilot Studio Agent (GET /api/agent/audio-jobs/:id/download-url):
+// returns the SAS URL as a JSON string (instead of a 302 redirect) so a Copilot Studio Topic
+// can bind it to an Adaptive Card's Action.OpenUrl button.
+function createAgentDownloadUrlHandler(dependencies: AppDependencies): RouteHandler {
+  const { blobStore, jobStore, logger } = dependencies;
+
+  return async (request, response, next) => {
+    try {
+      const audioJob = await jobStore.getAudioJob(String(request.params.id));
+      if (!audioJob) {
+        throw new AppError(404, 'AUDIO_JOB_NOT_FOUND', '找不到对应音频任务。');
+      }
+      if (audioJob.status !== 'audio_ready' || !audioJob.audio) {
+        throw new AppError(409, 'AUDIO_NOT_READY', '音频尚未生成完成。');
+      }
+
+      const signedUrl = await blobStore.getDownloadUrl(audioJob.audio, audioJob.downloadFileName);
+
+      logger.info(
+        {
+          event: 'agent_download_url_issued',
+          audioJobId: audioJob.id,
+          documentId: audioJob.documentId,
+        },
+        'agent_download_url_issued',
+      );
+
+      if (signedUrl) {
+        response.json({
+          downloadUrl: signedUrl,
+          expiresAt: new Date(Date.now() + USER_DELEGATION_SAS_TTL_MS).toISOString(),
+        });
+        return;
+      }
+
+      // Local/dev fallback when no real Azure Blob Storage is configured: point at the
+      // existing browser redirect endpoint, which has no real expiry in that mode.
+      const fallbackUrl = `${request.protocol}://${request.get('host')}/api/audio-jobs/${audioJob.id}/download`;
+      response.json({ downloadUrl: fallbackUrl, expiresAt: null });
+    } catch (error) {
+      next(error);
+    }
+  };
+}
+
+export function createApp(overrides: Partial<AppDependencies> = {}) {
+  const defaults = buildDefaultDependencies();
+  const dependencies: AppDependencies = {
+    ...defaults,
+    ...overrides,
+  };
+
+  const { blobStore, config, jobStore, logger, scriptGenerator, speechSynthesizer } =
+    dependencies;
+  const app = express();
+
+  // POST /api/agent/documents needs the larger agentDocumentJsonParser (base64 uploads
+  // inflate ~33% over MAX_UPLOAD_BYTES) instead of this default 2mb limit. It must be
+  // excluded here so the default parser doesn't already reject the body before the
+  // route-specific parser mounted below ever runs.
+  const defaultJsonParser = express.json({ limit: '2mb' });
+  app.use((request, response, next) => {
+    if (request.path === '/api/agent/documents') {
+      next();
+      return;
+    }
+    defaultJsonParser(request, response, next);
   });
+
+  app.get('/healthz', (_request, response) => {
+    response.json({ status: 'ok' });
+  });
+
+  app.get('/readyz', async (_request, response) => {
+    const [blob, scriptGeneratorReadiness, speech] = await Promise.all([
+      blobStore.checkReadiness(),
+      scriptGenerator.checkReadiness(),
+      speechSynthesizer.checkReadiness(),
+    ]);
+    const ok = blob.ok && scriptGeneratorReadiness.ok && speech.ok;
+    response.status(ok ? 200 : 503).json({
+      status: ok ? 'ready' : 'not_ready',
+      dependencies: {
+        storage: blob,
+        scriptGenerator: scriptGeneratorReadiness,
+        speech,
+      },
+    });
+  });
+
+  app.get('/api/voices', (_request, response) => {
+    response.json({
+      defaultHostVoice: config.defaultHostVoice,
+      defaultGuestVoice: config.defaultGuestVoice,
+      voices: CHINESE_VOICE_OPTIONS,
+    });
+  });
+
+  const documentUploadHandler = async (
+    request: express.Request,
+    response: express.Response,
+    next: express.NextFunction,
+  ) => {
+    try {
+      const requestId = String(request.body.requestId ?? '').trim();
+      if (!requestId) {
+        throw new AppError(400, 'REQUEST_ID_REQUIRED', '上传请求必须提供 requestId。');
+      }
+
+      const existing = await jobStore.getDocumentByRequestId(requestId);
+      if (existing) {
+        response.json({ document: serializeDocument(existing), reused: true });
+        return;
+      }
+
+      if (!request.file) {
+        throw new AppError(400, 'UPLOAD_FILE_REQUIRED', '请选择一个 PDF 或 PPTX 文件。');
+      }
+
+      const result = await processDocumentUpload(dependencies, {
+        requestId,
+        originalFileName: request.file.originalname,
+        mimeType: request.file.mimetype,
+        buffer: request.file.buffer,
+      });
+      response
+        .status(result.reused ? 200 : 201)
+        .json({ document: serializeDocument(result.document), reused: result.reused });
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  const scriptCreateHandler = createScriptCreateHandler(dependencies);
+  const scriptUpdateHandler = createScriptUpdateHandler(dependencies);
+  const scriptConfirmHandler = createScriptConfirmHandler(dependencies);
+  const audioJobCreateHandler = createAudioJobCreateHandler(dependencies);
+  const audioJobGetHandler = createAudioJobGetHandler(dependencies);
+  const agentDocumentUploadHandler = createAgentDocumentUploadHandler(dependencies);
+  const agentDownloadUrlHandler = createAgentDownloadUrlHandler(dependencies);
+  const agentApiKeyGate = requireAgentApiKey(config);
+
+  // Browser web app routes (no per-request auth beyond unguessable IDs — unchanged behavior).
+  app.post('/api/documents', upload.single('file'), documentUploadHandler);
+  app.post('/api/scripts', scriptCreateHandler);
+  app.patch('/api/scripts/:id', scriptUpdateHandler);
+  app.post('/api/scripts/:id/confirm', scriptConfirmHandler);
+  app.post('/api/audio-jobs', audioJobCreateHandler);
+  app.get('/api/audio-jobs/:id', audioJobGetHandler);
+
+  // M365 Copilot Studio Agent routes: same business logic, gated by requireAgentApiKey.
+  app.post(
+    '/api/agent/documents',
+    agentApiKeyGate,
+    agentDocumentJsonParser,
+    agentDocumentUploadHandler,
+  );
+  app.post('/api/agent/scripts', agentApiKeyGate, scriptCreateHandler);
+  app.patch('/api/agent/scripts/:id', agentApiKeyGate, scriptUpdateHandler);
+  app.post('/api/agent/scripts/:id/confirm', agentApiKeyGate, scriptConfirmHandler);
+  app.post('/api/agent/audio-jobs', agentApiKeyGate, audioJobCreateHandler);
+  app.get('/api/agent/audio-jobs/:id', agentApiKeyGate, audioJobGetHandler);
+  app.get('/api/agent/audio-jobs/:id/download-url', agentApiKeyGate, agentDownloadUrlHandler);
 
   app.get('/api/audio-jobs/:id/download', async (request, response, next) => {
     try {
@@ -769,6 +1012,17 @@ export function createApp(overrides: Partial<AppDependencies> = {}) {
             code: error.code,
             message: error.message,
             details: error.details,
+          },
+        });
+        return;
+      }
+
+      if (error instanceof ZodError) {
+        response.status(400).json({
+          error: {
+            code: 'REQUEST_VALIDATION_FAILED',
+            message: '请求参数校验失败。',
+            details: error.issues,
           },
         });
         return;

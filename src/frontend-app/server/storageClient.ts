@@ -11,6 +11,10 @@ import path from 'node:path';
 import { AppError } from './errors';
 import { BlobContainer, BlobReference, BlobStore, ReadinessCheckResult } from './types';
 
+// Shared with app.ts's agent download-url endpoint so the JSON `expiresAt` it reports to
+// callers (e.g. the M365 Copilot Studio Agent) stays in sync with the real SAS lifetime here.
+export const USER_DELEGATION_SAS_TTL_MS = 15 * 60_000;
+
 async function streamToBuffer(response: BlobDownloadResponseParsed): Promise<Buffer> {
   const stream = response.readableStreamBody;
   if (!stream) {
@@ -99,7 +103,7 @@ export class RealAzureBlobStore implements BlobStore {
 
   async getDownloadUrl(reference: BlobReference, downloadFileName: string): Promise<string> {
     const startsOn = new Date(Date.now() - 60_000);
-    const expiresOn = new Date(Date.now() + 15 * 60_000);
+    const expiresOn = new Date(Date.now() + USER_DELEGATION_SAS_TTL_MS);
     const delegationKey = await this.serviceClient.getUserDelegationKey(startsOn, expiresOn);
     const sas = generateBlobSASQueryParameters(
       {
