@@ -140,3 +140,10 @@ export async function getAudioJob(audioJobId: string): Promise<AudioJobDto> {
   const response = await requestJson<{ audioJob: AudioJobDto }>(`/api/audio-jobs/${audioJobId}`);
   return response.audioJob;
 }
+
+export async function listAudioJobs(documentId: string): Promise<AudioJobDto[]> {
+  const response = await requestJson<{ audioJobs: AudioJobDto[] }>(
+    `/api/documents/${documentId}/audio-jobs`,
+  );
+  return response.audioJobs;
+}

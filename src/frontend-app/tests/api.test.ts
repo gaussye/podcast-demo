@@ -278,4 +278,67 @@ describe('api integration', () => {
     });
     expect(retryJob.status).toBe(202);
   });
+
+  it('allows generating audio again after a prior generation already succeeded, and lists full history', async () => {
+    const { app } = createTestApp();
+    const client = request(app);
+    const uploadResponse = await uploadFixture(client, 'sample.pptx', 'doc-regen-audio-1');
+    const scriptResponse = await client.post('/api/scripts').send({
+      documentId: uploadResponse.body.document.id,
+      participantCount: 2,
+      targetDurationMinutes: 5,
+      style: '轻松讲解',
+      requestId: 'script-regen-audio-1',
+    });
+    await client
+      .post(`/api/scripts/${scriptResponse.body.script.id}/confirm`)
+      .send({ requestId: 'confirm-regen-audio-1' })
+      .expect(200);
+
+    const documentId = uploadResponse.body.document.id;
+    const scriptId = scriptResponse.body.script.id;
+
+    const firstJob = await client.post('/api/audio-jobs').send({
+      documentId,
+      scriptId,
+      hostVoice: 'zh-CN-XiaoxiaoNeural',
+      guestVoice: 'zh-CN-YunxiNeural',
+      requestId: 'audio-regen-1',
+    });
+    expect(firstJob.status).toBe(202);
+
+    let job1 = firstJob.body.audioJob;
+    for (let attempt = 0; attempt < 20 && job1.status === 'audio_pending'; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      job1 = (await client.get(`/api/audio-jobs/${job1.id}`)).body.audioJob;
+    }
+    expect(job1.status).toBe('audio_ready');
+
+    // Regression test: previously, once document.status moved past 'script_confirmed' (to
+    // 'audio_ready' after the first successful job), a second generation attempt was rejected
+    // with SCRIPT_NOT_CONFIRMED even though the script itself was still confirmed. This must now
+    // succeed -- users should be able to regenerate audio (e.g. with a different voice) freely
+    // once the script has been confirmed once.
+    const secondJob = await client.post('/api/audio-jobs').send({
+      documentId,
+      scriptId,
+      hostVoice: 'zh-CN-YunyangNeural',
+      guestVoice: 'zh-CN-XiaoyiNeural',
+      requestId: 'audio-regen-2',
+    });
+    expect(secondJob.status).toBe(202);
+
+    let job2 = secondJob.body.audioJob;
+    for (let attempt = 0; attempt < 20 && job2.status === 'audio_pending'; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      job2 = (await client.get(`/api/audio-jobs/${job2.id}`)).body.audioJob;
+    }
+    expect(job2.status).toBe('audio_ready');
+
+    // The full history endpoint must return both jobs, newest first.
+    const history = await client.get(`/api/documents/${documentId}/audio-jobs`).expect(200);
+    expect(history.body.audioJobs).toHaveLength(2);
+    expect(history.body.audioJobs[0].id).toBe(job2.id);
+    expect(history.body.audioJobs[1].id).toBe(job1.id);
+  });
 });

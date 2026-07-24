@@ -56,6 +56,7 @@ export interface JobStore {
   getDocumentByRequestId(requestId: string): Promise<DocumentRecord | undefined>;
   getScriptByRequestId(requestId: string): Promise<ScriptRecord | undefined>;
   getAudioJobByRequestId(requestId: string): Promise<AudioJobRecord | undefined>;
+  listAudioJobsByDocument(documentId: string): Promise<AudioJobRecord[]>;
   markMutationHandled(
     scope: Exclude<IdempotencyScope, 'document:create' | 'script:create' | 'audio:create'>,
     requestId: string,
@@ -183,6 +184,15 @@ abstract class BaseJobStore implements JobStore {
   async getAudioJobByRequestId(requestId: string): Promise<AudioJobRecord | undefined> {
     const existing = this.state.idempotency[idempotencyKey('audio:create', requestId)];
     return existing ? clone(this.state.audioJobs[existing.entityId]) : undefined;
+  }
+
+  // Returns every audio job ever created for a document, newest first, so the UI can show a
+  // full generation history rather than only the single most recent job.
+  async listAudioJobsByDocument(documentId: string): Promise<AudioJobRecord[]> {
+    return Object.values(this.state.audioJobs)
+      .filter((job) => job.documentId === documentId)
+      .map((job) => clone(job))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
   async markMutationHandled(

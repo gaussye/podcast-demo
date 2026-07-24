@@ -5,10 +5,17 @@ import {
   fetchVoices,
   generateScript,
   getAudioJob,
+  listAudioJobs,
   saveScriptEdits,
   uploadDocument,
 } from './api';
 import { AudioJobDto, DocumentDto, ScriptDto, VoiceLocaleOptionDto, VoiceOptionDto } from './types';
+
+function estimateTextareaRows(text: string): number {
+  const lineBreaks = (text.match(/\n/g) ?? []).length + 1;
+  const wrappedLines = Math.ceil(text.length / 34);
+  return Math.min(8, Math.max(2, Math.max(lineBreaks, wrappedLines)));
+}
 
 function App() {
   const [voices, setVoices] = useState<VoiceOptionDto[]>([]);
@@ -19,7 +26,7 @@ function App() {
 
   const [document, setDocument] = useState<DocumentDto | null>(null);
   const [script, setScript] = useState<ScriptDto | null>(null);
-  const [audioJob, setAudioJob] = useState<AudioJobDto | null>(null);
+  const [audioJobs, setAudioJobs] = useState<AudioJobDto[]>([]);
 
   const [participantCount, setParticipantCount] = useState(2);
   const [targetDurationMinutes, setTargetDurationMinutes] = useState(5);
@@ -76,17 +83,21 @@ function App() {
   }
 
   useEffect(() => {
-    if (!audioJob || audioJob.status !== 'audio_pending') {
+    const pendingIds = audioJobs.filter((job) => job.status === 'audio_pending').map((job) => job.id);
+    if (pendingIds.length === 0) {
       return;
     }
 
     const timer = window.setInterval(() => {
       void (async () => {
         try {
-          const latest = await getAudioJob(audioJob.id);
-          setAudioJob(latest);
-          if (latest.status === 'failed') {
-            setAudioError(latest.errorMessage ?? '音频生成失败，请稍后重试。');
+          const updates = await Promise.all(pendingIds.map((id) => getAudioJob(id)));
+          setAudioJobs((current) =>
+            current.map((job) => updates.find((updated) => updated.id === job.id) ?? job),
+          );
+          const failedUpdate = updates.find((updated) => updated.status === 'failed');
+          if (failedUpdate) {
+            setAudioError(failedUpdate.errorMessage ?? '音频生成失败，请稍后重试。');
           }
         } catch (error) {
           setAudioError(error instanceof Error ? error.message : '读取音频任务状态失败。');
@@ -95,15 +106,7 @@ function App() {
     }, 2000);
 
     return () => window.clearInterval(timer);
-  }, [audioJob]);
-
-  const audioSource = useMemo(() => {
-    if (!audioJob || audioJob.status !== 'audio_ready' || !audioJob.downloadUrl) {
-      return '';
-    }
-
-    return audioJob.downloadUrl;
-  }, [audioJob]);
+  }, [audioJobs]);
 
   async function handleFileSelected(file: File | null) {
     if (!file) {
@@ -115,7 +118,7 @@ function App() {
     setScriptError('');
     setAudioError('');
     setScript(null);
-    setAudioJob(null);
+    setAudioJobs([]);
     setConfirmChecked(false);
     setUploadProgress(0);
 
@@ -138,7 +141,7 @@ function App() {
     setScriptLoading(true);
     setScriptError('');
     setAudioError('');
-    setAudioJob(null);
+    setAudioJobs([]);
     setConfirmChecked(false);
     try {
       const generated = await generateScript({
@@ -223,7 +226,10 @@ function App() {
         hostVoice,
         guestVoice,
       });
-      setAudioJob(created);
+      // Re-fetch the full history from the server (rather than only prepending the new job
+      // locally) so the list stays authoritative even if this job was reused via idempotency.
+      const history = await listAudioJobs(document.id);
+      setAudioJobs(history.length > 0 ? history : [created]);
       setDocument((current) =>
         current ? { ...current, status: created.status, currentAudioJobId: created.id } : current,
       );
@@ -287,7 +293,9 @@ function App() {
                 状态：{document.status} · 类型：{document.fileType.toUpperCase()} · 文本长度：
                 {document.textLength}
               </p>
-              <p className="preview-text">{document.previewText || '暂无摘要预览。'}</p>
+              <div className="scroll-panel preview-scroll">
+                <p className="preview-text">{document.previewText || '暂无摘要预览。'}</p>
+              </div>
             </div>
           )}
         </section>
@@ -347,7 +355,7 @@ function App() {
                   }
                 />
               </label>
-              <div className="script-list">
+              <div className="scroll-panel script-list">
                 {script.turns.map((turn, index) => (
                   <div key={`${turn.speaker}-${index}`} className="turn-card">
                     <div className="turn-header">
@@ -355,7 +363,7 @@ function App() {
                       <small>第 {index + 1} 段</small>
                     </div>
                     <textarea
-                      rows={4}
+                      rows={estimateTextareaRows(turn.text)}
                       value={turn.text}
                       disabled={script.confirmed}
                       onChange={(event) =>
@@ -441,31 +449,47 @@ function App() {
             onClick={handleGenerateAudio}
             disabled={!script?.confirmed || audioLoading}
           >
-            {audioLoading ? '提交中...' : '生成音频'}
+            {audioLoading ? '提交中...' : audioJobs.length > 0 ? '再次生成音频' : '生成音频'}
           </button>
           {audioError && <p className="error-text">{audioError}</p>}
           {script && !script.confirmed && (
             <p className="hint">请先点击“确认脚本”，音频生成按钮才会启用。</p>
           )}
-          {audioJob && (
-            <div className="result-card">
-              <p className="meta">
-                任务状态：
-                {audioJob.status === 'audio_pending'
-                  ? '音频生成中'
-                  : audioJob.status === 'audio_ready'
-                    ? '音频已就绪'
-                    : '音频生成失败'}
-              </p>
-              {audioJob.status === 'audio_pending' && <p className="hint">系统每 2 秒自动刷新状态。</p>}
-              {audioJob.status === 'audio_ready' && audioSource && (
-                <>
-                  <audio controls src={audioSource} className="audio-player" />
-                  <a className="download-link" href={audioSource} download={audioJob.downloadFileName}>
-                    下载 MP3
-                  </a>
-                </>
-              )}
+          {script?.confirmed && (
+            <p className="hint">脚本已确认后可重复生成音频，例如尝试不同音色；每次生成都会保留历史记录。</p>
+          )}
+          {audioJobs.length > 0 && (
+            <div className="scroll-panel audio-job-list">
+              {audioJobs.map((job, index) => {
+                const jobSource =
+                  job.status === 'audio_ready' && job.downloadUrl ? job.downloadUrl : '';
+                return (
+                  <div key={job.id} className="result-card">
+                    <p className="meta">
+                      第 {audioJobs.length - index} 次生成 ·{' '}
+                      {job.status === 'audio_pending'
+                        ? '音频生成中'
+                        : job.status === 'audio_ready'
+                          ? '音频已就绪'
+                          : '音频生成失败'}
+                      {' · '}
+                      {job.hostVoice} / {job.guestVoice}
+                    </p>
+                    {job.status === 'audio_pending' && <p className="hint">系统每 2 秒自动刷新状态。</p>}
+                    {job.status === 'failed' && job.errorMessage && (
+                      <p className="error-text">{job.errorMessage}</p>
+                    )}
+                    {job.status === 'audio_ready' && jobSource && (
+                      <>
+                        <audio controls src={jobSource} className="audio-player" />
+                        <a className="download-link" href={jobSource} download={job.downloadFileName}>
+                          下载 MP3
+                        </a>
+                      </>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
         </section>

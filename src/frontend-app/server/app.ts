@@ -699,8 +699,16 @@ function createAudioJobCreateHandler(dependencies: AppDependencies): RouteHandle
       if (!script) {
         throw new AppError(404, 'SCRIPT_NOT_FOUND', '找不到对应脚本。');
       }
-      if (!script.confirmed || document.status !== 'script_confirmed') {
+      if (!script.confirmed) {
+        // Gate solely on the script's own confirmed flag -- which never reverts once set -- not
+        // on document.status. document.status is a display-only "latest stage" marker that moves
+        // to 'audio_pending'/'audio_ready' after the first successful job, so gating on
+        // `=== 'script_confirmed'` incorrectly blocked every subsequent regeneration attempt for
+        // an already-confirmed script (e.g. trying a different voice, or simply generating again).
         throw new AppError(403, 'SCRIPT_NOT_CONFIRMED', '请先明确确认脚本，再生成音频。');
+      }
+      if (script.documentId !== document.id) {
+        throw new AppError(400, 'SCRIPT_DOCUMENT_MISMATCH', '脚本与文档不匹配。');
       }
 
       const createdAt = now();
@@ -749,6 +757,27 @@ function createAudioJobGetHandler(dependencies: AppDependencies): RouteHandler {
       }
 
       response.json({ audioJob: serializeAudioJob(audioJob) });
+    } catch (error) {
+      next(error);
+    }
+  };
+}
+
+// Lists every audio job generated for a document (newest first) so the browser UI can render
+// full generation history instead of only the single most recently created job.
+function createDocumentAudioJobsListHandler(dependencies: AppDependencies): RouteHandler {
+  const { jobStore } = dependencies;
+
+  return async (request, response, next) => {
+    try {
+      const documentId = String(request.params.id);
+      const document = await jobStore.getDocument(documentId);
+      if (!document) {
+        throw new AppError(404, 'DOCUMENT_NOT_FOUND', '找不到对应文档。');
+      }
+
+      const audioJobs = await jobStore.listAudioJobsByDocument(documentId);
+      response.json({ audioJobs: audioJobs.map(serializeAudioJob) });
     } catch (error) {
       next(error);
     }
@@ -935,6 +964,7 @@ export function createApp(overrides: Partial<AppDependencies> = {}) {
   const scriptConfirmHandler = createScriptConfirmHandler(dependencies);
   const audioJobCreateHandler = createAudioJobCreateHandler(dependencies);
   const audioJobGetHandler = createAudioJobGetHandler(dependencies);
+  const documentAudioJobsListHandler = createDocumentAudioJobsListHandler(dependencies);
   const agentDocumentUploadHandler = createAgentDocumentUploadHandler(dependencies);
   const agentDownloadUrlHandler = createAgentDownloadUrlHandler(dependencies);
   const agentApiKeyGate = requireAgentApiKey(config);
@@ -946,6 +976,7 @@ export function createApp(overrides: Partial<AppDependencies> = {}) {
   app.post('/api/scripts/:id/confirm', scriptConfirmHandler);
   app.post('/api/audio-jobs', audioJobCreateHandler);
   app.get('/api/audio-jobs/:id', audioJobGetHandler);
+  app.get('/api/documents/:id/audio-jobs', documentAudioJobsListHandler);
 
   // M365 Copilot Studio Agent routes: same business logic, gated by requireAgentApiKey.
   app.post(

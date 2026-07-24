@@ -201,6 +201,42 @@ textarea {
   color: #d3dbef;
 }
 
+.scroll-panel {
+  overflow-y: auto;
+  padding-right: 8px;
+  scrollbar-width: thin;
+  scrollbar-color: #3a4a78 #131826;
+}
+
+.scroll-panel::-webkit-scrollbar {
+  width: 8px;
+}
+
+.scroll-panel::-webkit-scrollbar-track {
+  background: #131826;
+  border-radius: 999px;
+}
+
+.scroll-panel::-webkit-scrollbar-thumb {
+  background: #3a4a78;
+  border-radius: 999px;
+}
+
+.scroll-panel::-webkit-scrollbar-thumb:hover {
+  background: #4a5d94;
+}
+
+.preview-scroll {
+  max-height: 220px;
+}
+
+.audio-job-list {
+  max-height: 520px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
 .meta {
   margin-top: 0;
   color: #92a0c2;
@@ -222,6 +258,7 @@ textarea {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  max-height: 460px;
 }
 
 .turn-card {
