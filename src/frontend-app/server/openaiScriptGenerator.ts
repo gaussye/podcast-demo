@@ -104,7 +104,10 @@ export class RealAzureOpenAiScriptGenerator implements ScriptGenerator {
       },
       body: JSON.stringify({
         messages,
-        temperature: 0.7,
+        // Intentionally omit `temperature`: newer reasoning-style deployments (e.g. the
+        // gpt-5 family) only support the default value and reject any explicit override
+        // with a 400 "Unsupported value" error. Omitting it keeps this generator compatible
+        // across both classic chat models and reasoning models without per-model branching.
         response_format: { type: 'json_object' },
       }),
     });
