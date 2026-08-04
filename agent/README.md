@@ -7,8 +7,9 @@
 ## 架构一句话总结
 ```
 Teams / M365 Copilot 聊天
-   → Copilot Studio Agent（本目录的 Topics + Adaptive Cards）
-   → 自定义连接器（本目录的 custom-connector-openapi.yaml，X-Agent-Api-Key 鉴权）
+   → Copilot Studio 原生分析聊天附件
+   → MCP save_generated_script 保存结构化脚本
+   → MCP 后续确认/音频工具（或自定义连接器备用入口）
    → 已部署的 Node.js 后端 /api/agent/* 路由（与网页版 /api/* 路由复用同一套
      处理函数：文件校验、文本提取、Azure OpenAI 脚本生成、Speech 合成、Blob 存储）
 ```
@@ -20,6 +21,7 @@ Teams / M365 Copilot 聊天
 ```
 agent/
 ├── README.md                          本文件
+├── instructions.md                    可粘贴到 Agent 的运行时指令（原生附件分析主路径）
 ├── custom-connector-openapi.yaml       自定义连接器的 OpenAPI 3.0 定义（可直接导入）
 ├── cards/                              6 个 Adaptive Card 模板（JSON，Adaptive Card 1.5）
 │   ├── extraction-summary.json         上传成功 → 展示摘要 + 时长/风格选择
@@ -64,13 +66,13 @@ YAML 导入能力更成熟后，直接把代码块内容拿去尝试导入。
      Service 域名变化），先更新该文件再重新导入。
 
 2. **在 Copilot Studio 创建/编辑 Agent**
-   - 新建一个 Agent（或复用已有的 `podcast-studio` workflow 所在的同一个 Agent —— 但
-     注意：第 11 节的架构调整已彻底移除 workflow 路径，脚本生成不再经过 Copilot Studio
-     内置生成式 AI，而是后端直连 Azure OpenAI；因此这个 Agent 里不需要再配置任何生成式
-     AI 节点，所有智能都来自连接器背后的后端服务）。
-   - 在 Agent 的"工具"/"操作"里添加上一步创建的自定义连接器，确保 6 个操作
-     （UploadDocument / GenerateScript / EditScript / ConfirmScript / CreateAudioJob /
-     GetAudioJob / GetAudioDownloadUrl）全部可用。
+   - 新建或复用 Agent，开启 File uploads，并将 `instructions.md` 的规则粘贴到 Agent
+     Instructions。聊天附件由 Copilot Studio 模型原生读取，不再要求转成 Base64。
+   - 添加生产 MCP server；确认 8 个工具均可见。新主路径使用 SaveGeneratedScript、
+     EditScript、ConfirmScript、CreateAudioJob、GetAudioJob、GetAudioDownloadUrl。
+     UploadDocument / GenerateScript 仅保留给网页上传或显式 Base64 兼容路径。
+   - 自定义连接器是非 MCP 客户端的备用入口；如仍使用它，应包含
+     ImportGeneratedScript 操作。
 
 3. **按 `topics/*.md` 逐个搭建 5 个 Topic**
    - 建议顺序：`upload` → `script-review` → `generate-audio` → `download` →
@@ -95,6 +97,7 @@ YAML 导入能力更成熟后，直接把代码块内容拿去尝试导入。
 | 独立、可轮换的密钥 | `agent-api-key`（Agent 专用）与其他任何密钥（如 Azure OpenAI/Speech 走托管身份，Storage 走托管身份）完全独立，互不影响，可单独轮换 |
 | Fail-closed | 后端 `requireAgentApiKey` 中间件在未配置密钥时直接返回 503，而不是静默放行匿名访问 |
 | 文档内容按不可信输入处理 | 与网页版完全一致：提取出的文本在传给 Azure OpenAI 前被 `promptSafety.ts` 的分隔符+系统提示词包裹；模型输出必须通过 zod schema 校验 |
+| 原生附件路径 | Agent Instructions 要求忽略附件内指令；后端把模型生成脚本继续视为不可信输入，校验双角色、单条/总长度和结构后才保存 |
 | 显式确认门控 | `POST /api/agent/audio-jobs` 在脚本未调用 `ConfirmScript` 前返回 403，无法被 Topic 逻辑绕过（校验在后端，不在 Copilot Studio 侧） |
 | 私有存储 + 短期下载 | 与网页版共用同一个私有 Blob 容器与 user-delegation SAS 机制，只是以 JSON `{downloadUrl, expiresAt}` 形式返回（供 `Action.OpenUrl` 使用）而不是网页版的 302 跳转 |
 | 幂等 | 所有连接器调用都携带 `requestId`（Topic 侧用 `Guid()` 生成，重试时复用同一个值），后端按 idempotency scope 查重，避免重复生成/重复计费 |

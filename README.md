@@ -5,8 +5,8 @@
 - **自定义网页 UI**：上传文档、查看提取摘要、生成并编辑双人对谈脚本、显式确认后选择主持人/
   嘉宾中文神经声音生成音频，在线播放并下载 MP3。
 - **M365 Copilot（Teams / M365 Copilot 对话）中的 Agent**（见 `agent/`）：作为额外入口，
-  通过自定义连接器直接调用同一个 App Service 后端的 `/api/agent/*` 路由，复用完全相同的
-  业务逻辑（不重复实现）。
+  原生读取聊天附件并生成结构化双人脚本，再通过 MCP `save_generated_script` 保存未确认草稿；
+  后续确认、语音和下载仍调用同一个 App Service 后端，复用完全相同的业务逻辑。
 
 浏览器代码和 Copilot Studio Agent 定义中都不出现任何 Azure 密钥或终结点。
 
@@ -26,6 +26,8 @@
     （user-delegation SAS，不公开容器）。
   - `/api/agent/*`：与上面等价的路由，供 M365 Copilot Studio Agent 的自定义连接器调用，
     独立的 `X-Agent-Api-Key` 鉴权，未配置密钥时 fail-closed（503）。
+  - `/mcp`：向 Copilot Studio 暴露 8 个工具；其中 `save_generated_script` 接收 Agent 原生分析
+    附件后生成的结构化脚本，无需传输附件二进制或 Base64，并始终保存为未确认草稿。
   - 全部密钥（Speech key）只保存在 App Service 应用设置/Key Vault 引用中；Storage 和
     Azure OpenAI 访问均使用系统托管身份 + RBAC，不下发/不存储 API Key。
 - **agent/**（M365 Copilot Studio Agent 设计文档 + Adaptive Card / Topic 规格 + 自定义连接器

@@ -7,12 +7,34 @@ export const scriptTurnSchema = z
   })
   .strict();
 
+export const scriptTurnsSchema = z
+  .array(scriptTurnSchema)
+  .min(2)
+  .max(40)
+  .superRefine((turns, context) => {
+    const speakers = new Set(turns.map((turn) => turn.speaker));
+    if (!speakers.has('host') || !speakers.has('guest')) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: '脚本必须同时包含 host 和 guest 两个角色。',
+      });
+    }
+
+    const totalCharacters = turns.reduce((sum, turn) => sum + turn.text.length, 0);
+    if (totalCharacters > 30_000) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: '脚本台词总长度不能超过 30000 个字符。',
+      });
+    }
+  });
+
 export const podcastScriptSchema = z
   .object({
     title: z.string().trim().min(1).max(200),
     hostVoiceHint: z.string().trim().min(1).max(100).optional(),
     guestVoiceHint: z.string().trim().min(1).max(100).optional(),
-    turns: z.array(scriptTurnSchema).min(2).max(40),
+    turns: scriptTurnsSchema,
   })
   .strict();
 
@@ -30,7 +52,7 @@ export const updateScriptRequestSchema = z
   .object({
     requestId: z.string().trim().min(1).max(200),
     title: z.string().trim().min(1).max(200).optional(),
-    turns: z.array(scriptTurnSchema).min(2).max(40).optional(),
+    turns: scriptTurnsSchema.optional(),
   })
   .strict()
   .refine((value) => value.title !== undefined || value.turns !== undefined, {
@@ -63,5 +85,23 @@ export const agentUploadDocumentRequestSchema = z
     requestId: z.string().trim().min(1).max(200),
     fileName: z.string().trim().min(1).max(260),
     contentBase64: z.string().trim().min(1),
+  })
+  .strict();
+
+export const importGeneratedScriptRequestSchema = z
+  .object({
+    requestId: z.string().trim().min(1).max(200),
+    sourceFileName: z
+      .string()
+      .trim()
+      .min(1)
+      .max(260)
+      .regex(/\.(pdf|pptx)$/i, 'sourceFileName 必须以 .pdf 或 .pptx 结尾。'),
+    targetDurationMinutes: z.number().int().min(1).max(60),
+    style: z.string().trim().min(1).max(200),
+    title: z.string().trim().min(1).max(200),
+    hostVoiceHint: z.string().trim().min(1).max(100).optional(),
+    guestVoiceHint: z.string().trim().min(1).max(100).optional(),
+    turns: scriptTurnsSchema,
   })
   .strict();

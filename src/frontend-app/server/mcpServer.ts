@@ -7,7 +7,8 @@ import {
   agentUploadDocumentRequestSchema,
   createAudioJobRequestSchema,
   createScriptRequestSchema,
-  scriptTurnSchema,
+  importGeneratedScriptRequestSchema,
+  scriptTurnsSchema,
 } from './schemas';
 
 // server.registerTool()'s real signature has two unconstrained-by-default generic parameters
@@ -31,13 +32,14 @@ function registerTool(
   untypedRegisterTool(name, config, cb);
 }
 
-// The seven REST route handlers this MCP server wraps, already bound to the running app's
+// The REST route handlers this MCP server wraps, already bound to the running app's
 // AppDependencies (jobStore, scriptGenerator, speechSynthesizer, blobStore). Passed in from
 // app.ts's createApp() so the MCP tools share the exact same handler instances — and therefore
 // the exact same in-memory/on-disk state — as the browser and M365 Copilot Agent REST routes,
 // rather than constructing a second, divergent set of dependencies.
 export interface McpToolHandlers {
   agentDocumentUploadHandler: ExpressLikeHandler;
+  generatedScriptImportHandler: ExpressLikeHandler;
   scriptCreateHandler: ExpressLikeHandler;
   scriptUpdateHandler: ExpressLikeHandler;
   scriptConfirmHandler: ExpressLikeHandler;
@@ -88,15 +90,29 @@ async function runTool(
 // inference) breaks that recursion; the tool callbacks then take loosely-typed `args`, which is
 // fine since every handler still validates against its full Zod schema internally.
 const uploadDocumentShape: z.ZodRawShape = agentUploadDocumentRequestSchema.shape;
+const importGeneratedScriptShape: z.ZodRawShape = {
+  requestId: importGeneratedScriptRequestSchema.shape.requestId,
+  sourceFileName: importGeneratedScriptRequestSchema.shape.sourceFileName,
+  targetDurationMinutes: importGeneratedScriptRequestSchema.shape.targetDurationMinutes,
+  style: importGeneratedScriptRequestSchema.shape.style,
+  title: importGeneratedScriptRequestSchema.shape.title,
+  hostVoiceHint: importGeneratedScriptRequestSchema.shape.hostVoiceHint,
+  guestVoiceHint: importGeneratedScriptRequestSchema.shape.guestVoiceHint,
+  turnsJson: z
+    .string()
+    .trim()
+    .min(1)
+    .max(50_000)
+    .describe(
+      '完整台词的 JSON 数组字符串，例如 [{"speaker":"host","text":"..."},{"speaker":"guest","text":"..."}]。speaker 只能是 host 或 guest。',
+    ),
+};
 const generateScriptShape: z.ZodRawShape = createScriptRequestSchema.shape;
 const editScriptShape: z.ZodRawShape = {
   scriptId: z.string().trim().min(1).describe('要编辑的脚本 ID（generate_script 返回的 script.id）'),
   requestId: z.string().trim().min(1).max(200).describe('幂等请求 ID，同一 ID 重复提交不会重复生效'),
   title: z.string().trim().min(1).max(200).optional().describe('新的脚本标题（可选）'),
-  turns: z
-    .array(scriptTurnSchema)
-    .min(2)
-    .max(40)
+  turns: scriptTurnsSchema
     .optional()
     .describe('新的完整对话轮次列表（可选；提供则整体替换原有台词）'),
 };
@@ -124,6 +140,39 @@ export function buildMcpServer(handlers: McpToolHandlers): McpServer {
       inputSchema: uploadDocumentShape,
     },
     async (args) => runTool(handlers.agentDocumentUploadHandler, { body: args }),
+  );
+
+  registerTool(
+    server,
+    'save_generated_script',
+    {
+      title: '保存已生成的播客脚本',
+      description:
+        '当用户在 Copilot Studio 对话中上传 PDF/PPTX，且对话模型已经直接读取附件并生成双人播客脚本后，' +
+        '必须调用本工具保存结构化脚本，而不是调用 upload_document。把完整的 host/guest turns 序列化为 turnsJson；' +
+        '脚本会被严格校验并保存为未确认草稿。调用后必须向用户展示脚本，只有用户明确确认后才能调用 confirm_script，' +
+        '绝不能自动确认或直接生成音频。相同 requestId 重复调用会返回同一脚本。',
+      inputSchema: importGeneratedScriptShape,
+    },
+    async (args) => {
+      const { turnsJson, ...body } = args;
+      try {
+        return runTool(handlers.generatedScriptImportHandler, {
+          body: { ...body, turns: JSON.parse(String(turnsJson)) },
+        });
+      } catch {
+        return toolResult(
+          {
+            error: {
+              code: 'INVALID_TURNS_JSON',
+              message:
+                'turnsJson 必须是有效的 JSON 数组字符串，每项包含 speaker（host 或 guest）和 text。',
+            },
+          },
+          true,
+        );
+      }
+    },
   );
 
   registerTool(

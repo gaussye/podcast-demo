@@ -17,6 +17,7 @@ import {
   confirmScriptRequestSchema,
   createAudioJobRequestSchema,
   createScriptRequestSchema,
+  importGeneratedScriptRequestSchema,
   podcastScriptSchema,
   updateScriptRequestSchema,
 } from './schemas';
@@ -577,6 +578,99 @@ function createScriptCreateHandler(dependencies: AppDependencies): RouteHandler 
   };
 }
 
+function createGeneratedScriptImportHandler(dependencies: AppDependencies): RouteHandler {
+  const { jobStore, logger } = dependencies;
+
+  return async (request, response, next) => {
+    try {
+      const input = importGeneratedScriptRequestSchema.parse(request.body);
+      // Isolate this workflow's idempotency records from upload_document/generate_script even if
+      // an agent accidentally reuses the same external requestId across different tools.
+      const idempotencyRequestId = `generated-script:${input.requestId}`;
+      const existingScript = await jobStore.getScriptByRequestId(idempotencyRequestId);
+      if (existingScript) {
+        const existingDocument = await jobStore.getDocument(existingScript.documentId);
+        response.json({
+          document: existingDocument ? serializeDocument(existingDocument) : undefined,
+          script: serializeScript(existingScript),
+          reused: true,
+        });
+        return;
+      }
+
+      const sourceFileName =
+        path.basename(input.sourceFileName).replace(/[\u0000-\u001f\u007f]/g, '_').trim() ||
+        'uploaded-document.pdf';
+      const fileType = path.extname(sourceFileName).toLowerCase() === '.pptx' ? 'pptx' : 'pdf';
+      const createdAt = now();
+      const documentId = newId('document');
+      const scriptId = newId('script');
+
+      const documentResult = await jobStore.createDocumentIfAbsent(idempotencyRequestId, {
+        id: documentId,
+        requestId: input.requestId,
+        status: 'script_generated',
+        originalFileName: sourceFileName,
+        fileType,
+        sizeBytes: 0,
+        extractedText: '',
+        previewText: '脚本由 Copilot Studio 对话模型直接分析附件后生成；后端未接收或保存原始文件。',
+        createdAt,
+        updatedAt: createdAt,
+        currentScriptId: scriptId,
+      });
+
+      const scriptResult = await jobStore.createScriptIfAbsent(idempotencyRequestId, {
+        id: scriptId,
+        requestId: input.requestId,
+        documentId: documentResult.record.id,
+        participantCount: 2,
+        targetDurationMinutes: input.targetDurationMinutes,
+        style: input.style,
+        title: input.title,
+        hostVoiceHint: input.hostVoiceHint,
+        guestVoiceHint: input.guestVoiceHint,
+        turns: input.turns,
+        status: 'ready',
+        confirmed: false,
+        createdAt,
+        updatedAt: createdAt,
+      });
+
+      const document = await jobStore.updateDocument(documentResult.record.id, (current) => ({
+        ...current,
+        status: 'script_generated',
+        currentScriptId: scriptResult.record.id,
+        updatedAt: now(),
+      }));
+
+      logger.info(
+        {
+          event: 'generated_script_imported',
+          documentId: document.id,
+          scriptId: scriptResult.record.id,
+          requestId: input.requestId,
+          sourceFileType: fileType,
+          turnCount: scriptResult.record.turns.length,
+          totalCharacters: scriptResult.record.turns.reduce(
+            (sum, turn) => sum + turn.text.length,
+            0,
+          ),
+        },
+        'generated_script_imported',
+      );
+
+      response.status(201).json({
+        document: serializeDocument(document),
+        script: serializeScript(scriptResult.record),
+        reused: false,
+      });
+    } catch (error) {
+      next(error);
+    }
+  };
+}
+
 function createScriptUpdateHandler(dependencies: AppDependencies): RouteHandler {
   const { jobStore, logger } = dependencies;
 
@@ -960,6 +1054,7 @@ export function createApp(overrides: Partial<AppDependencies> = {}) {
   };
 
   const scriptCreateHandler = createScriptCreateHandler(dependencies);
+  const generatedScriptImportHandler = createGeneratedScriptImportHandler(dependencies);
   const scriptUpdateHandler = createScriptUpdateHandler(dependencies);
   const scriptConfirmHandler = createScriptConfirmHandler(dependencies);
   const audioJobCreateHandler = createAudioJobCreateHandler(dependencies);
@@ -986,6 +1081,7 @@ export function createApp(overrides: Partial<AppDependencies> = {}) {
     agentDocumentUploadHandler,
   );
   app.post('/api/agent/scripts', agentApiKeyGate, scriptCreateHandler);
+  app.post('/api/agent/generated-scripts', agentApiKeyGate, generatedScriptImportHandler);
   app.patch('/api/agent/scripts/:id', agentApiKeyGate, scriptUpdateHandler);
   app.post('/api/agent/scripts/:id/confirm', agentApiKeyGate, scriptConfirmHandler);
   app.post('/api/agent/audio-jobs', agentApiKeyGate, audioJobCreateHandler);
@@ -993,7 +1089,7 @@ export function createApp(overrides: Partial<AppDependencies> = {}) {
   app.get('/api/agent/audio-jobs/:id/download-url', agentApiKeyGate, agentDownloadUrlHandler);
 
   // MCP (Model Context Protocol) endpoint: lets a Copilot Studio agent's "Add MCP server"
-  // tool call the exact same seven operations as /api/agent/*, over the MCP Streamable HTTP
+  // tool call the same operations as /api/agent/*, over the MCP Streamable HTTP
   // transport instead of a custom connector. Gated by the same requireAgentApiKey check (the
   // MCP client supplies X-Agent-Api-Key via Copilot Studio's "API key" auth option). Each tool
   // call is dispatched, in-process, to the very same handler instances mounted above — see
@@ -1001,6 +1097,7 @@ export function createApp(overrides: Partial<AppDependencies> = {}) {
   // between the REST and MCP entry points.
   const mcpToolHandlers = {
     agentDocumentUploadHandler,
+    generatedScriptImportHandler,
     scriptCreateHandler,
     scriptUpdateHandler,
     scriptConfirmHandler,

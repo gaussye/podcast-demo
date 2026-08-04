@@ -196,6 +196,41 @@ describe('agent (M365 Copilot Studio) routes', () => {
     await fs.rm(testDataDir, { recursive: true, force: true });
   });
 
+  it('imports a script produced from Copilot native PDF analysis without uploading file bytes', async () => {
+    const { app, testDataDir } = createTestApp();
+    const payload = {
+      requestId: 'agent-native-script',
+      sourceFileName: '培训材料.pdf',
+      targetDurationMinutes: 10,
+      style: '轻松讲解',
+      title: '培训材料播客',
+      turns: [
+        { speaker: 'host', text: '欢迎来到本期节目。' },
+        { speaker: 'guest', text: '今天一起解读培训材料。' },
+      ],
+    };
+
+    const first = await request(app)
+      .post('/api/agent/generated-scripts')
+      .set('X-Agent-Api-Key', AGENT_API_KEY)
+      .send(payload);
+    expect(first.status).toBe(201);
+    expect(first.body.script.confirmed).toBe(false);
+    expect(first.body.document.originalFileName).toBe('培训材料.pdf');
+    expect(first.body.document.sizeBytes).toBe(0);
+
+    const replay = await request(app)
+      .post('/api/agent/generated-scripts')
+      .set('X-Agent-Api-Key', AGENT_API_KEY)
+      .send({ ...payload, title: '不应覆盖' });
+    expect(replay.status).toBe(200);
+    expect(replay.body.reused).toBe(true);
+    expect(replay.body.script.id).toBe(first.body.script.id);
+    expect(replay.body.script.title).toBe(payload.title);
+
+    await fs.rm(testDataDir, { recursive: true, force: true });
+  });
+
   it('returns 409 AUDIO_NOT_READY from the download-url endpoint before synthesis completes', async () => {
     const { app, testDataDir } = createTestApp();
     const client = request(app);
